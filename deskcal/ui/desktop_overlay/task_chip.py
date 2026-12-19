@@ -10,7 +10,7 @@ import sys
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QWidget
 
-from deskcal.ui.desktop_overlay.day_tasks import TaskDragHandle
+from deskcal.ui.desktop_overlay.day_tasks import DragHandle
 from deskcal.ui.style_utils import ElidingLabel
 
 
@@ -42,7 +42,7 @@ class TaskChipWidget(QWidget):
             self.setStyleSheet(
                 'QWidget#calendarTaskChip[dragging="true"] { background: #434c5e; border-radius: 4px; }'
             )
-            self.drag_handle = TaskDragHandle(name)
+            self.drag_handle = DragHandle(name)
             layout.addWidget(self.drag_handle)
         else:
             self._checkbox = QCheckBox()

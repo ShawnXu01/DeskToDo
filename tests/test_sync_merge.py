@@ -125,3 +125,12 @@ def test_gist_metadata_only_update_leaves_existing_task_file_out_of_patch(monkey
         lambda *args, **kwargs: SimpleNamespace(json=lambda: {"files": files}, raise_for_status=lambda: None),
     )
     assert provider.pull() == {**tasks, "calendar_metadata": metadata}
+
+
+def test_legacy_edit_preserves_load_and_explicit_auto_clears_it():
+    for key in ("dated_tasks", "floating_tasks"):
+        original = dict(_task("id", "2026-01-01T10:00:00"), workload_level=5)
+        update = _task("id", "2026-01-01T11:00:00", "updated")
+        assert merge_payloads({key: [original]}, {key: [update]})[key][0]["workload_level"] == 5
+        update["workload_level"] = None
+        assert merge_payloads({key: [original]}, {key: [update]})[key][0]["workload_level"] is None

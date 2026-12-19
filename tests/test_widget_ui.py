@@ -93,6 +93,9 @@ def test_menu_bar_opens_settings_only_from_menu_and_can_restore_hidden_panels(ap
         def open_config_panel(self):
             self.settings_count += 1
 
+        def set_desktop_visible(self, visible):
+            self.setVisible(visible)
+
         def start_guided_tour(self):
             assert self.isVisible()
             self.tour_count += 1
@@ -1209,3 +1212,433 @@ def test_scroll_calendar_returns_to_current_month_after_inactivity(app, calendar
 
     today = date.today()
     assert scroll_view._centered_section().key == (today.year, today.month)
+
+
+def _drag_to(handle, target):
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+    move = QMouseEvent(
+        QEvent.Type.MouseMove, QPointF(handle.mapFromGlobal(target)), QPointF(target),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(handle, move)
+    QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.mapFromGlobal(target))
+
+
+def test_single_row_drag_across_dates(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    view = ClickCalendarView(store)
+    view.resize(1050, 750)
+    view.show()
+    try:
+        day = view._day_cells[8]._day
+        task = DatedTask.create("移到明天", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day),
+                                start_time=time(13, 20), location="A", notes="notes")
+        store.add_dated_task(task)
+        store.save()
+        view.render()
+        app.processEvents()
+        source, target = view._day_cells[8:10]
+        handle = source.findChild(TaskChipWidget).drag_handle
+        assert handle.isEnabled()
+        _drag_to(handle, target.mapToGlobal(target.rect().center()))
+        store.load()
+        moved = store.dated_tasks[task.id]
+        assert moved.recurrence.date == target._day
+        assert (moved.start_time, moved.location, moved.notes) == (time(13, 20), "A", "notes")
+        assert store.calendar.order_for(target._day) == [task.id]
+        assert not source._task_list._rows and target._task_list._rows[0][0] == task.id
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("mode", [CALENDAR_INTERACTION_CLICK, CALENDAR_INTERACTION_SCROLL])
+def test_day_rollover_updates_badge_and_month(app, tmp_path, monkeypatch, mode):
+    from deskcal.ui.desktop_overlay import calendar_grid
+
+    class LocalDate(date):
+        current = date(2026, 12, 31)
+
+        @classmethod
+        def today(cls):
+            return cls.current
+
+    monkeypatch.setattr(calendar_grid, "date", LocalDate)
+    grid = CalendarGrid(TaskStore(tmp_path / "tasks.json"), interaction_mode=mode)
+    grid.resize(1000, 760)
+    grid.show()
+    try:
+        app.processEvents()
+        LocalDate.current = date(2027, 1, 1)
+        grid._day_timer.timeout.emit()
+        app.processEvents()
+        cell = grid.tour_target_cell()
+        assert cell._day == LocalDate.current
+        assert any(label.text() == "今天" for label in cell.findChildren(QLabel))
+        assert (grid._click_view._year, grid._click_view._month) == (2027, 1)
+        if grid._scroll_view:
+            assert grid._scroll_view._centered_section().key == (2027, 1)
+        grid._click_view._go_next_month()
+        LocalDate.current = date(2027, 1, 2)
+        grid.check_date()
+        assert grid._click_view._month == 2
+    finally:
+        grid.close()
+
+
+def test_time_sections_and_enter_save(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    dialog = TaskDialog(store)
+    dialog.show()
+    dialog._name_edit.setText("Meeting")
+    dialog._all_day_check.setChecked(False)
+    app.processEvents()
+    edit = dialog._start_time_edit
+    line = edit.lineEdit()
+    for x in (5, 10, 15):
+        edit.setTime(QTime(9, 0))
+        QTest.mouseClick(line, Qt.MouseButton.LeftButton, pos=QPoint(x, line.height() // 2))
+        assert line.selectedText() == "09"
+        QTest.keyClicks(edit, "13")
+        assert edit.time() == QTime(13, 0)
+    QTest.mouseClick(line, Qt.MouseButton.LeftButton, pos=QPoint(28, line.height() // 2))
+    assert line.selectedText() == "00"
+    QTest.keyClicks(edit, "45")
+    QTest.keyClick(edit, Qt.Key.Key_Return)
+    task, = store.dated_tasks.values()
+    assert task.start_time == time(13, 45)
+    dialog = TaskDialog(store, existing_task=task)
+    dialog.show()
+    notes = dialog._notes_edit
+    QTest.keyClicks(notes, "first")
+    QTest.keyClick(notes, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    QTest.keyClicks(notes, "next")
+    QTest.keyClick(notes, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+    store.load()
+    assert store.dated_tasks[task.id].notes == "first\nnext"
+
+
+def test_panel_handle_reorder_move_and_visibility(app, tmp_path, monkeypatch):
+    from deskcal.ui.desktop_overlay.day_tasks import DragHandle
+    monkeypatch.setenv("DESKTODO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    store = WidgetConfigStore()
+    store.load()
+    key = store.create_panel("目标")
+    for item in store.items:
+        item.enabled = item.type_id in ("progress", "countdown", "floating_todo")
+        item.panel_id = key if item.enabled else MAIN_PANEL_ID
+    store.save()
+    window = OverlayWindow(TaskStore())
+    window.set_desktop_visible(True)
+    window.open_config_panel()
+    tab = window._config_window._widgets_tab
+    tabs = tab._panel_picker
+    tabs.setCurrentIndex(1)
+    app.processEvents()
+    panel = window._component_panels[key]
+
+    def row(i):
+        return tab._list.itemWidget(tab._list.item(i))
+
+    try:
+        for _ in range(6):
+            before = [item.type_id for item in store.enabled_items(key)]
+            last = row(2)
+            _drag_to(row(0).findChild(DragHandle), last.mapToGlobal(QPoint(30, 47)))
+            app.processEvents()
+            store.load()
+            assert [item.type_id for item in store.enabled_items(key)] == before[1:] + before[:1]
+        tab._visible.click()
+        assert not panel.isVisible() and window.isVisible()
+        window.set_desktop_visible(False)
+        window.set_desktop_visible(True)
+        assert not panel.isVisible()
+        store.load()
+        assert key in store.hidden_panels and len(store.enabled_items(key)) == 3
+        tab._visible.click()
+        assert panel.isVisible()
+        _drag_to(row(0).findChild(DragHandle), tabs.mapToGlobal(tabs.tabRect(0).center()))
+        store.load()
+        assert len(store.enabled_items(key)) == 2
+        assert len(store.enabled_items(MAIN_PANEL_ID)) == 1
+        tab._visible.click()
+        assert panel.isVisible() and not window.isVisible()
+        window.set_desktop_visible(False)
+        assert not panel.isVisible()
+        window.set_desktop_visible(True)
+        assert panel.isVisible() and not window.isVisible()
+        tab._visible.click()
+    finally:
+        window._config_window.close()
+        window.set_desktop_visible(False)
+        window.close()
+
+
+def test_desktop_double_click_publishes_without_settings(app, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QTimer
+    from deskcal.ui.config_panel.item_editor import ProgressSettingsDialog
+    from deskcal.ui.desktop_overlay.widgets.progress_widget import ProgressWidget
+
+    monkeypatch.setenv("DESKTODO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    store = WidgetConfigStore()
+    store.load()
+    for item in store.items:
+        item.enabled = item.type_id == "progress"
+        if item.enabled:
+            item.config = {"items": [{"title": "First", "start": "2026-01-01", "end": "2027-01-01"}]}
+    store.save()
+    window = OverlayWindow(TaskStore())
+    window.set_desktop_visible(True)
+    app.processEvents()
+    titles = []
+
+    def change():
+        editor = app.activeModalWidget()
+        if isinstance(editor, ProgressSettingsDialog):
+            titles.append(editor._title.text())
+            editor._title.setText("Updated")
+            QTest.keyClick(editor._title, Qt.Key.Key_Return)
+            editor.close()
+
+    try:
+        progress = window.findChild(ProgressWidget)
+        timer = QTimer(window, interval=40)
+        timer.timeout.connect(change)
+        timer.start()
+        QTest.mouseDClick(progress, Qt.MouseButton.LeftButton, pos=QPoint(14, 14))
+        QTest.qWait(180)
+        timer.stop()
+        assert titles == ["First"]
+        assert window._config_window is None
+        store.load()
+        assert store.enabled_items()[0].config["items"][0]["title"] == "Updated"
+    finally:
+        window.close()
+
+
+def test_statistics_drilldown_and_refresh(app, tmp_path, monkeypatch):
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+    monkeypatch.setenv("DESKTODO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    tasks = TaskStore(tmp_path / "tasks.json")
+    widgets = WidgetConfigStore(tmp_path / "widgets.json")
+    widgets.load()
+    window = ConfigWindow(widgets, lambda: None, task_store=tasks)
+    window.resize(window.minimumSize())
+    window.show()
+    tab = window.findChild(StatisticsTab)
+    try:
+        window._nav_list.setCurrentRow(window._stack.indexOf(tab.parentWidget().parentWidget()))
+        app.processEvents()
+        assert tab.timer.isActive()
+        assert tab.metrics[0][0].text() == "0"
+        task = DatedTask.create("Meeting", Priority.WHITE, RecurrenceRule(RecurrenceType.ONCE, date.today()))
+        tasks.add_dated_task(task)
+        tab.refresh()
+        assert tab.metrics[0][0].text() == "1"
+        assert tab.metrics[2][0].text() == "10%"
+        tab.capacity.setValue(4)
+        assert tab.metrics[2][0].text() == "20%"
+        tab.group.button(2).click()
+        assert len(tab.days) == 14
+        assert tab.days[0].count == 1
+        tab.advance(1)
+        assert tab.metrics[0][0].text() == "0"
+        assert len(tab.history.days) == 364
+        tab.pick_week(date.today())
+        assert tab.days[tab.chart.index].day == date.today()
+        assert len(tab.days) == 7
+        assert tab.bounds(date(2028, 2, 29))[0].weekday() == 0
+        tab.switch(1)
+        assert tab.bounds(date(2028, 2, 29))[1] == 29
+        assert not tasks.file_path.exists()
+        window._nav_list.setCurrentRow(0)
+        assert not tab.timer.isActive()
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_workload_slider_save_edit_reset_and_stats(app, tmp_path, floating):
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+
+    store = TaskStore(tmp_path / "tasks.json")
+    dialog = TaskDialog(store, floating=floating)
+    dialog.show()
+    app.processEvents()
+    dialog._name_edit.setText("搬家")
+    slider = dialog._workload
+    assert slider.level is None
+    QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width()-14, 31))
+    assert slider.level == 5
+    assert "8h" in dialog._estimate.text()
+    QTest.keyClick(slider, Qt.Key.Key_Return)
+    store.load()
+    task, = list(store.iter_active_floating_tasks() if floating else store.iter_active_dated_tasks())
+    assert task.workload_level == 5
+    stats = StatisticsTab(store)
+    stats.refresh()
+    if floating:
+        assert "8.0 h" in stats.backlog.text()
+        assert stats.metrics[0][0].text() == "0"
+    else:
+        assert stats.metrics[2][0].text() == "150%"
+        assert stats.level_counts[5].text() == "很重  1"
+    edit = TaskDialog(store, existing_task=task)
+    edit.show()
+    assert edit._workload.value() == 5
+    QTest.keyClick(edit._workload, Qt.Key.Key_Home)
+    QTest.keyClick(edit._workload, Qt.Key.Key_Return)
+    store.load()
+    assert store.get_task(task.id).workload_level is None
+    stats.refresh()
+    if floating:
+        assert "1.0 h" in stats.backlog.text()
+    else:
+        assert stats.level_counts[0].text() == "自动  1"
+
+
+def test_delete_rechecks_task_after_confirmation(app, tmp_path, monkeypatch):
+    store = TaskStore(tmp_path / "tasks.json")
+    day = date(2026, 12, 31)
+    next_day = date(2027, 1, 1)
+    task = DatedTask.create("移动日程", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day))
+    store.add_dated_task(task)
+    dialog = TaskDialog(store, existing_task=task)
+
+    def confirm(*args):
+        store.move_occurrence(task.id, day, next_day, 0)
+        return QMessageBox.StandardButton.Yes
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, text: warnings.append(title))
+    dialog._on_delete()
+    store.load()
+    assert warnings == ["记录已更新"]
+    moved, = store.iter_active_dated_tasks()
+    assert moved.recurrence.date == next_day
+    dialog.close()
+
+
+def test_tour_temporarily_shows_hidden_calendar(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("DESKTODO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    store = WidgetConfigStore()
+    store.load()
+    store.hidden_panels.add(MAIN_PANEL_ID)
+    for item in store.items:
+        item.enabled = False
+    store.save()
+    window = OverlayWindow(TaskStore())
+    try:
+        window.set_desktop_visible(True)
+        assert not window.isVisible()
+        window.start_guided_tour()
+        assert window._guided_tour.isVisible()
+        window._guided_tour._dismiss()
+        assert not window.isVisible()
+        assert MAIN_PANEL_ID in window._widget_store.hidden_panels
+    finally:
+        window.close()
+
+
+def test_statistics_term_scope(app, tmp_path):
+    from deskcal.core.schedule_models import Term
+    from deskcal.core.schedule_storage import ScheduleStore
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+    from datetime import timedelta
+
+    today = date.today()
+    tasks = TaskStore(tmp_path / "tasks.json")
+    schedule = ScheduleStore(tmp_path / "schedule.json")
+    term = Term.create("Current", today, today)
+    old = Term.create("Past", today-timedelta(days=100), today-timedelta(days=1))
+    old.archived = True
+    schedule.add_term(old)
+    schedule.add_term(term)
+    schedule.save()
+    for name in ("Quiz1", "Meeting"):
+        tasks.add_dated_task(DatedTask.create(name, Priority.WHITE, RecurrenceRule(RecurrenceType.ONCE, today)))
+    tab = StatisticsTab(tasks)
+    tab.refresh()
+    card = tab.counts
+    assert card.scope.currentData() == term.id
+    assert sum(n for n, _ in card.ring.parts) == 1
+    card.modes.button(1).click()
+    assert sum(n for n, _ in card.ring.parts) == 2
+    card.scope.setCurrentIndex(card.scope.findData(old.id))
+    assert not card.ring.parts
+    card.scope.setCurrentIndex(card.scope.findData("period"))
+    assert card.days is tab.days
+    tab.advance(1)
+    assert not card.ring.parts
+    schedule.file_path.unlink()
+    tab.refresh()
+    assert card.scope.count() == 2
+    tab.close()
+
+
+def test_statistics_click_category_lists_entire_period(app, tmp_path):
+    from datetime import timedelta
+    from PyQt6.QtWidgets import QDialog, QListWidget, QPushButton
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+
+    tasks = TaskStore(tmp_path / "tasks.json")
+    today = date.today()
+    for i in range(23):
+        rule = RecurrenceRule(RecurrenceType.ONCE, today + timedelta(days=i-21))
+        tasks.add_dated_task(DatedTask.create(f"Quiz{i}", Priority.WHITE, rule))
+    tasks.add_dated_task(DatedTask.create("Mid1", Priority.WHITE, RecurrenceRule(RecurrenceType.ONCE, today)))
+    tab = StatisticsTab(tasks)
+    card = tab.counts
+    from deskcal.core.workload import estimate
+    card.days = estimate(tasks, today-timedelta(days=21), today+timedelta(days=1))
+    card.render_counts()
+    assert card.ring.parts[0][0] == 22
+    for row, name, size in [(0, "Quiz", 23), (1, "Midterm", 1)]:
+        button = card.legend.itemAt(row+1).widget()
+        assert isinstance(button, QPushButton)
+        button.click()
+        app.processEvents()
+        dialog = next(d for d in card.findChildren(QDialog) if d.isVisible())
+        assert dialog.windowTitle() == name
+        listing = dialog.findChild(QListWidget)
+        assert listing.count() == size
+        if row == 0:
+            assert "Quiz0" in listing.item(0).text()
+            assert "未来" in listing.item(22).text()
+        dialog.reject()
+    tab.close()
+
+
+def test_statistics_auto_term_follows_calendar_until_manual_choice(app, tmp_path):
+    from datetime import timedelta
+    from deskcal.core.schedule_models import Term
+    from deskcal.core.schedule_storage import ScheduleStore
+    from deskcal.ui.config_panel.statistics import CountCard
+
+    today = date.today()
+    tomorrow = today + timedelta(days=1)
+    card = CountCard(TaskStore(tmp_path / "tasks.json"))
+    card.sync_terms(today)
+    assert card.scope.currentData() == "year"
+    schedule = ScheduleStore(tmp_path / "schedule.json")
+    current = Term.create("First", today, today)
+    following = Term.create("Next", tomorrow, tomorrow)
+    schedule.add_term(current)
+    schedule.add_term(following)
+    schedule.save()
+    card.sync_terms(today)
+    assert card.scope.currentData() == current.id
+    card.sync_terms(tomorrow)
+    assert card.scope.currentData() == following.id
+    card.scope.setCurrentIndex(card.scope.findData(current.id))
+    card.sync_terms(tomorrow + timedelta(days=1))
+    assert card.scope.currentData() == current.id
+    card.close()

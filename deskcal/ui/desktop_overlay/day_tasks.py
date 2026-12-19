@@ -1,4 +1,4 @@
-"""Reorder the visible occurrences within a single date."""
+"""Reorder tasks locally and forward cross-day drops to the calendar."""
 from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QEasingCurve, QParallelAnimationGroup, QPoint, QPropertyAnimation, QTimer, Qt, pyqtSignal
@@ -6,7 +6,7 @@ from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import QApplication, QScrollArea, QWidget
 
 
-class TaskDragHandle(QWidget):
+class DragHandle(QWidget):
     pressed = pyqtSignal(QPoint)
     moved = pyqtSignal(QPoint)
     released = pyqtSignal(QPoint)
@@ -18,14 +18,9 @@ class TaskDragHandle(QWidget):
         self._held = False
         self.setFixedSize(21, 16)
         self.setAccessibleName(f"调整顺序：{name}")
-        self.setToolTip("拖动调整当天顺序")
+        self.setToolTip("拖动排序或移至其他日期")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    def set_sortable(self, sortable: bool) -> None:
-        self.setEnabled(sortable)
-        self.setCursor(Qt.CursorShape.OpenHandCursor if sortable else Qt.CursorShape.ArrowCursor)
-        self.setToolTip("拖动调整当天顺序" if sortable else "")
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -84,6 +79,9 @@ class TaskDragHandle(QWidget):
 
 class DayTaskList(QWidget):
     orderChanged = pyqtSignal(list)
+    hovering = pyqtSignal(str, QPoint)
+    dropped = pyqtSignal(str, QPoint)
+    dragEnded = pyqtSignal()
 
     def __init__(self, scroll: QScrollArea):
         super().__init__()
@@ -99,7 +97,7 @@ class DayTaskList(QWidget):
         self._autoscroll = QTimer(self, interval=35)
         self._autoscroll.timeout.connect(self._scroll_during_drag)
 
-    def set_rows(self, rows: list[tuple[str, QWidget, TaskDragHandle]]) -> None:
+    def set_rows(self, rows: list[tuple[str, QWidget, DragHandle]]) -> None:
         self._finish_drag(commit=False)
         self._animation.stop()
         self._animation.clear()
@@ -110,7 +108,6 @@ class DayTaskList(QWidget):
         for task_id, row, handle in rows:
             row.setParent(self)
             entry = (task_id, row)
-            handle.set_sortable(len(rows) > 1)
             handle.pressed.connect(lambda position, item=entry: self._press(item, position))
             handle.moved.connect(self._move)
             handle.released.connect(self._release)
@@ -163,7 +160,7 @@ class DayTaskList(QWidget):
             return
         if self._original is None:
             threshold = min(QApplication.startDragDistance(), max(2, self._row_height // 3))
-            if abs(position.y() - self._press_position.y()) < threshold:
+            if (position - self._press_position).manhattanLength() < threshold:
                 return
             self._original = list(self._rows)
             row = self._pressed[1]
@@ -173,6 +170,7 @@ class DayTaskList(QWidget):
             self._autoscroll.start()
 
         self._last_position = position
+        self.hovering.emit(self._pressed[0], position)
         top = self.mapFromGlobal(position).y() - self._pointer_offset
         top = max(0, min(top, (len(self._rows) - 1) * self._row_height))
         row = self._pressed[1]
@@ -198,11 +196,20 @@ class DayTaskList(QWidget):
             return
         self._move(self._last_position)
 
+    def insertion_index(self, position: QPoint) -> int:
+        y = self.mapFromGlobal(position).y()
+        return min(len(self._rows), max(0, (y + self._row_height // 2) // self._row_height))
+
     def _release(self, position: QPoint) -> None:
         viewport = self._scroll.viewport()
-        inside = viewport.rect().adjusted(-12, -12, 12, 12).contains(viewport.mapFromGlobal(position))
-        if inside:
+        inside = viewport.rect().contains(viewport.mapFromGlobal(position))
+        if self._pressed is not None:
             self._move(position)
+            if not inside and self._original is not None:
+                task_id = self._pressed[0]
+                self._finish_drag(commit=False)
+                self.dropped.emit(task_id, position)
+                return
         self._finish_drag(commit=inside)
 
     def _cancel(self) -> None:
@@ -214,6 +221,7 @@ class DayTaskList(QWidget):
         original, self._original = self._original, None
         if entry is None or original is None:
             return
+        self.dragEnded.emit()
         row = entry[1]
         row.setProperty("dragging", False)
         row.style().polish(row)

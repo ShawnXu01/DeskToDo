@@ -6,7 +6,7 @@ import sys
 from datetime import date, timedelta
 from typing import Callable
 
-from PyQt6.QtCore import QPoint, QRect, QTimer, Qt
+from PyQt6.QtCore import QPoint, QRect, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QDialog,
@@ -192,6 +192,10 @@ class DayCellWidget(QFrame):
             scroll_area.setVerticalScrollBar(CalendarScrollBar(on_scroll_requested))
         self._task_list = DayTaskList(scroll_area)
         self._task_list.orderChanged.connect(self._save_order)
+        self._task_list.hovering.connect(self._preview_drop)
+        self._task_list.dragEnded.connect(self._clear_preview)
+        self._task_list.dropped.connect(self._drop_task)
+        self._preview = None
         scroll_area.setWidget(self._task_list)
         scroll_area.setWidgetResizable(True)
         scroll_area.setFrameShape(QFrame.Shape.NoFrame)
@@ -227,6 +231,48 @@ class DayCellWidget(QFrame):
             )
             rows.append((task.id, chip, chip.drag_handle))
         self._task_list.set_rows(rows)
+
+    def _target(self, task_id: str, position: QPoint):
+        root = self.window()
+        cell = root.childAt(root.mapFromGlobal(position))
+        while cell is not None and not isinstance(cell, DayCellWidget):
+            cell = cell.parentWidget()
+        if cell is None or cell is self or cell._store is not self._store:
+            return None
+        task = self._store.dated_tasks.get(task_id)
+        if not task or task.recurrence.occurs_on(cell._day):
+            return None
+        return cell
+
+    def _clear_preview(self):
+        if self._preview is not None:
+            self._preview.hide()
+            self._preview.deleteLater()
+            self._preview = None
+
+    def _preview_drop(self, task_id: str, position: QPoint):
+        cell = self._target(task_id, position)
+        if cell is None:
+            self._clear_preview()
+            return
+        if self._preview is None:
+            self._preview = QFrame(self.window())
+            self._preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self._preview.setStyleSheet("background: rgba(70,150,255,45); border: 2px solid #74baff; border-radius: 5px;")
+        bounds = QRect(cell.mapTo(self.window(), QPoint()), cell.size())
+        self._preview.setGeometry(bounds.intersected(self.window().rect()))
+        self._preview.show()
+        self._preview.raise_()
+
+    def _drop_task(self, task_id: str, position: QPoint):
+        cell = self._target(task_id, position)
+        if cell is None:
+            return
+        index = cell._task_list.insertion_index(position)
+        if self._store.move_occurrence(task_id, self._day, cell._day, index):
+            tasks = list(self._store.iter_active_dated_tasks())
+            for changed in (self, cell):
+                changed.set_tasks(tasks, changed._on_edit, self._store)
 
     def _save_order(self, task_ids: list[str]) -> None:
         if self._store is not None and self._store.calendar.set_order(self._day, task_ids):
@@ -844,6 +890,24 @@ class ScrollCalendarView(CalendarView):
         self._restart_return_to_current_timer()
         QTimer.singleShot(0, self._maybe_prefetch)
 
+    def refresh_date(self, previous, current):
+        centered = self._centered_section()
+        self._initial_key = current
+        if not any(section.key == current for section in self._sections):
+            for section in self._sections:
+                self._content_layout.removeWidget(section)
+                section.deleteLater()
+            self._sections.clear()
+            for offset in range(-2, 4):
+                self._append_section(*shifted_month(*current, offset))
+            self._sync_content_height()
+            self._positioned = False
+            QTimer.singleShot(0, self.ensure_initial_position)
+        else:
+            self.render()
+            if previous != current and centered and centered.key == previous:
+                QTimer.singleShot(0, self._return_to_current_month)
+
     def _return_to_current_month(self) -> None:
         if self._extending:
             self._return_to_current_timer.start(250)
@@ -1020,6 +1084,8 @@ class ScrollCalendarView(CalendarView):
 class CalendarGrid(QWidget):
     """在原点击月历和新增连续滚动月历之间切换的稳定外层。"""
 
+    dayChanged = pyqtSignal()
+
     def __init__(
         self,
         store: TaskStore,
@@ -1038,9 +1104,32 @@ class CalendarGrid(QWidget):
         self._stack = QStackedWidget()
         layout.addWidget(self._stack)
 
+        self._today = date.today()
+        self._day_timer = QTimer(self, interval=10000)
+        self._day_timer.timeout.connect(self.check_date)
+        self._day_timer.start()
+        QGuiApplication.instance().applicationStateChanged.connect(self.check_date)
         self._click_view = ClickCalendarView(store)
         self._stack.addWidget(self._click_view)
         self.set_interaction_mode(interaction_mode)
+
+    def check_date(self):
+        today = date.today()
+        if today == self._today:
+            return
+        scroll = self._scroll_view
+        if scroll and scroll._extending:
+            return  # Do not invalidate a partially built month.
+        previous = (self._today.year, self._today.month)
+        current = (today.year, today.month)
+        self._today = today
+        click = self._click_view
+        if (click._year, click._month) == previous:
+            click._year, click._month = current
+        click.render()
+        if scroll:
+            scroll.refresh_date(previous, current)
+        self.dayChanged.emit()
 
     @property
     def interaction_mode(self) -> str:

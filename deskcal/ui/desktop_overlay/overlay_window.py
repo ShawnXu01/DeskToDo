@@ -37,7 +37,7 @@ from deskcal.core.storage import (
 )
 from deskcal.core.sync.gist_provider import GistSyncProvider
 from deskcal.services.sync_manager import SyncManager
-from deskcal.ui.config_panel.config_window import ConfigWindow
+from deskcal.ui.config_panel.config_window import ConfigWindow, SETTINGS_DIALOGS
 from deskcal.ui.desktop_overlay.calendar_grid import COLS, ROWS, CalendarGrid
 from deskcal.ui.desktop_overlay.component_panel import (
     DEFAULT_COMPONENT_WIDTH,
@@ -51,6 +51,8 @@ from deskcal.ui.desktop_overlay.desktop_panel import DesktopPanel
 from deskcal.ui.desktop_overlay.sidebar_todo import SidebarTodo
 from deskcal.ui.desktop_overlay.widgets.registry import MAIN_PANEL_ID, WIDGET_DEFINITIONS, WidgetConfigStore, WidgetInstanceConfig
 from deskcal.ui.desktop_overlay.widgets.schedule_widget import ScheduleWidget
+from deskcal.ui.desktop_overlay.widgets.progress_widget import ProgressWidget
+from deskcal.ui.desktop_overlay.widgets.weather_widget import WeatherWidget
 from deskcal.ui.onboarding.guided_tour import GuidedTourOverlay, TOUR_VERSION
 from deskcal.ui.style_utils import make_scroll_area_transparent
 from deskcal.utils import crypto
@@ -100,6 +102,9 @@ class OverlayWindow(DesktopPanel):
         self._screen_signal_connected = False
         self._widget_store = WidgetConfigStore()
         self._widget_store.load()
+        self._desktop_visible = False
+        self._tour_active = False
+        self._main_rendered = None
         self._restore_geometry()
 
         self._component_panels: dict[str, ComponentPanel] = {}
@@ -150,6 +155,7 @@ class OverlayWindow(DesktopPanel):
             interaction_mode=load_calendar_interaction_mode(),
             scroll_sensitivity=load_calendar_scroll_sensitivity(),
         )
+        self._calendar.dayChanged.connect(self._refresh_day_widgets)
         layout.addWidget(self._calendar, 1)
         self._refresh_calendar_font_for_current_screen()
 
@@ -436,6 +442,17 @@ class OverlayWindow(DesktopPanel):
         self._left_top_ratio = top_height / available
         self._widget_area_scroll.setFixedHeight(top_height)
 
+    def _refresh_day_widgets(self):
+        for panel in (self, *self._component_panels.values()):
+            for schedule in panel.findChildren(ScheduleWidget):
+                schedule._refresh()
+            for progress in panel.findChildren(ProgressWidget):
+                progress._tick()
+            for weather in panel.findChildren(WeatherWidget):
+                if not weather.isHidden():
+                    weather._refresh()
+        self._apply_left_split()
+
     def _on_sync_data_changed(self) -> None:
         self._calendar.render()
         if self._config_window is not None:
@@ -447,6 +464,14 @@ class OverlayWindow(DesktopPanel):
 
     def render_widgets(self) -> None:
         enabled_items = self._widget_store.enabled_items(MAIN_PANEL_ID)
+        rendered = [instance.to_dict() for instance in enabled_items]
+        if rendered == self._main_rendered:
+            for schedule in self._left_container.findChildren(ScheduleWidget):
+                schedule.reload_schedule()
+            self._apply_left_split()
+            self._render_component_panels()
+            return
+        self._main_rendered = rendered
         show_widgets = bool(enabled_items)
         refresh_adjustment = (
             hasattr(self, "_adjust_overlay")
@@ -474,7 +499,9 @@ class OverlayWindow(DesktopPanel):
             widget = self._create_widget(instance)
             if isinstance(widget, SidebarTodo):
                 self._sidebar = widget
-            if instance.type_id == "schedule":
+            # Keep the resizable bottom pane for the default order. If the user
+            # moves the schedule above another widget, render it inline instead.
+            if instance.type_id == "schedule" and instance is enabled_items[-1] and len(enabled_items) > 1:
                 self._schedule_layout.addWidget(widget)
                 self._schedule_enabled = True
                 continue
@@ -491,9 +518,27 @@ class OverlayWindow(DesktopPanel):
         else:
             widget = WIDGET_DEFINITIONS[instance.type_id].widget_class(instance.config)
         self._enable_widget_settings(widget, instance.type_id)
+        if instance.type_id in ("progress", "countdown"):
+            widget.editRequested.connect(
+                lambda index: self._edit_item(instance, index), Qt.ConnectionType.QueuedConnection,
+            )
         if isinstance(widget, ScheduleWidget):
             widget.config_changed.connect(lambda config: self._save_schedule_config(instance, config))
         return widget
+
+    def _edit_item(self, instance: WidgetInstanceConfig, index: int):
+        def changed(config):
+            instance.config = config
+            self._widget_store.save()
+            self.render_widgets()
+            if self._config_window:
+                self._config_window._widgets_tab.render()
+
+        dialog = SETTINGS_DIALOGS[instance.type_id](instance.config, index=index, on_change=changed)
+        if QGuiApplication.platformName() == "cocoa":
+            from deskcal.ui.desktop_overlay.macos_window import focus_task_editor
+            QTimer.singleShot(0, lambda: focus_task_editor(dialog) if dialog.isVisible() else None)
+        dialog.exec()
 
     def _save_schedule_config(self, instance: WidgetInstanceConfig, config: dict) -> None:
         instance.config = config
@@ -515,12 +560,23 @@ class OverlayWindow(DesktopPanel):
                 self._restore_component_geometry(panel)
                 self._component_panels[panel_id] = panel
                 panel.render_components(self._widget_store.enabled_items(panel_id), self._create_widget)
-                panel.setVisible(self.isVisible())
                 if not self.is_locked():
                     panel.set_locked(False)
             else:
                 panel.setWindowTitle(name)
                 panel.render_components(self._widget_store.enabled_items(panel_id), self._create_widget)
+
+        self._apply_visibility()
+
+    def set_desktop_visible(self, visible: bool):
+        self._desktop_visible = visible
+        self._apply_visibility()
+
+    def _apply_visibility(self):
+        hidden = self._widget_store.hidden_panels
+        self.setVisible(self._desktop_visible and (self._tour_active or MAIN_PANEL_ID not in hidden))
+        for key, panel in self._component_panels.items():
+            panel.setVisible(self._desktop_visible and key not in hidden)
 
     def _restore_component_geometry(self, panel: ComponentPanel) -> None:
         panel.restore_geometry(
@@ -580,8 +636,10 @@ class OverlayWindow(DesktopPanel):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        for panel in self._component_panels.values():
-            panel.show()
+        self._desktop_visible = True
+        self._calendar.check_date()
+        for key, panel in self._component_panels.items():
+            panel.setVisible(key not in self._widget_store.hidden_panels)
         window_handle = self.windowHandle()
         if window_handle is not None and not self._screen_signal_connected:
             window_handle.screenChanged.connect(lambda _screen: self._refresh_calendar_font_for_current_screen())
@@ -605,10 +663,14 @@ class OverlayWindow(DesktopPanel):
             self.start_guided_tour()
 
     def start_guided_tour(self) -> None:
+        self._tour_active = True
+        self._apply_visibility()
         self._guided_tour.setGeometry(self.rect())
         self._guided_tour.start()
 
     def _mark_guided_tour_completed(self) -> None:
+        self._tour_active = False
+        self._apply_visibility()
         mark_main_tour_completed(TOUR_VERSION)
 
     def _on_guided_tour_step_changed(self, step_key: str) -> None:
@@ -621,7 +683,7 @@ class OverlayWindow(DesktopPanel):
         elif key == "widgets":
             widget = self._widget_area_scroll
         elif key == "schedule":
-            widget = self._schedule_scroll if self._schedule_enabled and self._schedule_scroll.isVisible() else None
+            widget = self._left_container.findChild(ScheduleWidget)
         else:
             widget = None
         if widget is None or not widget.isVisible():

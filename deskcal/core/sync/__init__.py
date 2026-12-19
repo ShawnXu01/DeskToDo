@@ -9,7 +9,7 @@ from datetime import datetime
 from deskcal.core.calendar_metadata import merge_calendar_metadata
 
 
-_DATED_DETAILS = ("start_time", "end_time", "location", "notes", "completed_dates")
+_DATED_DETAILS = ("start_time", "end_time", "location", "notes", "completed_dates", "workload_level")
 
 
 class SyncProvider(ABC):
@@ -36,7 +36,9 @@ def merge_payloads(local: dict, remote: dict) -> dict:
         "dated_tasks": _merge_task_list(
             local.get("dated_tasks", []), remote.get("dated_tasks", []), _DATED_DETAILS,
         ),
-        "floating_tasks": _merge_task_list(local.get("floating_tasks", []), remote.get("floating_tasks", [])),
+        "floating_tasks": _merge_task_list(
+            local.get("floating_tasks", []), remote.get("floating_tasks", []), ("workload_level",),
+        ),
     }
     calendar = merge_calendar_metadata(local.get("calendar_metadata", {}), remote.get("calendar_metadata", {}))
     if calendar:

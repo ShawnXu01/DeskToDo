@@ -122,3 +122,21 @@ def test_floating_task_sort_key():
     tasks.sort(key=lambda t: t.sort_key())
     assert tasks[0] is todo
     assert tasks[1] is done
+
+
+def test_move_one_occurrence_preserves_others_and_round_trips():
+    monday, tuesday, following = date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 21)
+    for rule in (
+        RecurrenceRule(RecurrenceType.WEEKLY, weekdays=[1]),
+        RecurrenceRule(RecurrenceType.SPECIFIC_DATES, dates=[monday, following]),
+        RecurrenceRule(RecurrenceType.DAILY_RANGE, start=monday, end=following),
+    ):
+        target = tuesday if not rule.occurs_on(tuesday) else date(2026, 12, 22)
+        original = rule.to_dict()
+        assert not rule.move_occurrence(monday, following)
+        assert rule.move_occurrence(monday, target)
+        moved = RecurrenceRule.from_dict(rule.to_dict())
+        assert moved.occurs_on(target) and moved.occurs_on(following)
+        assert not moved.occurs_on(monday)
+        assert moved.move_occurrence(target, monday)
+        assert moved.to_dict() == original

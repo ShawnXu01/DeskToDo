@@ -135,6 +135,8 @@ class ComponentPanel(DesktopPanel):
     def render_components(self, instances, create_widget) -> None:
         rendered = [instance.to_dict() for instance in instances]
         if rendered == self._rendered:
+            for schedule in self.findChildren(ScheduleWidget):
+                schedule.reload_schedule()
             return
         self._rendered = rendered
         self.clear_components()

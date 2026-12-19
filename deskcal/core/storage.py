@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -279,6 +279,21 @@ class TaskStore:
 
     def save_calendar(self) -> None:
         atomic_write_json(self.calendar_path, self.calendar.to_dict())
+
+    def move_occurrence(self, task_id: str, source: date, target: date, index: int) -> bool:
+        task = self.dated_tasks.get(task_id)
+        if not task or task.is_deleted or not task.recurrence.move_occurrence(source, target):
+            return False
+        task.updated_at = datetime.now()
+        self.save()
+        remaining = [key for key in self.calendar.order_for(source) if key != task_id]
+        destination = self.calendar.tasks_for_day(target, self.iter_active_dated_tasks())
+        ids = [item.id for item in destination if item.id != task_id]
+        ids.insert(max(0, index), task_id)
+        self.calendar.set_order(source, remaining)
+        self.calendar.set_order(target, ids)
+        self.save_calendar()
+        return True
 
     def add_dated_task(self, task: DatedTask) -> None:
         self.dated_tasks[task.id] = task

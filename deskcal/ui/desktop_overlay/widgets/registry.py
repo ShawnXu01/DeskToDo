@@ -76,9 +76,11 @@ class WidgetConfigStore:
         self.file_path = file_path or get_widgets_file()
         self.items: list[WidgetInstanceConfig] = []
         self.component_panels: dict[str, str] = {}
+        self.hidden_panels: set[str] = set()
 
     def load(self) -> None:
         self.component_panels = {}
+        self.hidden_panels.clear()
         if not self.file_path.exists():
             default_order = MACOS_DEFAULT_ORDER if sys.platform == "darwin" else DEFAULT_ORDER
             self.items = [
@@ -90,6 +92,7 @@ class WidgetConfigStore:
         with open(self.file_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
         self.component_panels = {panel["id"]: panel["name"] for panel in raw.get("component_panels", [])}
+        self.hidden_panels = set(raw.get("hidden_panels", [])) & {MAIN_PANEL_ID, *self.component_panels}
         self.items = [WidgetInstanceConfig.from_dict(item) for item in raw.get("widgets", [])]
         for item in self.items:
             if item.panel_id not in self.component_panels:
@@ -113,6 +116,7 @@ class WidgetConfigStore:
 
     def save(self) -> None:
         payload = {
+            "hidden_panels": sorted(self.hidden_panels),
             "widgets": [item.to_dict() for item in self.items],
             "component_panels": [{"id": panel_id, "name": name} for panel_id, name in self.component_panels.items()],
         }
@@ -127,6 +131,7 @@ class WidgetConfigStore:
         return panel_id
 
     def remove_panel(self, panel_id: str) -> None:
+        self.hidden_panels.discard(panel_id)
         del self.component_panels[panel_id]
         for item in self.items:
             if item.panel_id == panel_id:

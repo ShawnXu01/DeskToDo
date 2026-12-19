@@ -72,6 +72,11 @@ class ScheduleWidget(QWidget):
         self._term_button.setText(f"{term.name}  ▾" if term else "设置课表  ▾")
         self._grid.set_term(term)
 
+    def reload_schedule(self):
+        # Course changes live in schedule.json, independently of widget settings.
+        self._store.load()
+        self._refresh()
+
     def _rebuild_menu(self) -> None:
         self._menu.clear()
         terms = sorted(self._store.terms.values(), key=lambda term: (term.archived, term.start_date))

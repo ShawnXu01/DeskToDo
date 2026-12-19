@@ -53,7 +53,7 @@ def main() -> None:
     store.load()
 
     window = OverlayWindow(store)
-    window.show()
+    window.set_desktop_visible(True)
     app.aboutToQuit.connect(window.persist_all_geometry)
 
     tray = TrayIcon(window)

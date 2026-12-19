@@ -59,13 +59,13 @@ class TrayIcon(QSystemTrayIcon):
         if self._hide_timer.isActive():
             self._restore_panels()
             return
-        self._window.hide()
+        self._window.set_desktop_visible(False)
         self._hide_timer.start(HIDE_DURATION_MS)
         self._hide_action.setText("提前结束隐藏")
 
     def _restore_panels(self) -> None:
         self._hide_timer.stop()
-        self._window.show()
+        self._window.set_desktop_visible(True)
         self._hide_action.setText(HIDE_LABEL)
 
     def _restart_tour(self) -> None:

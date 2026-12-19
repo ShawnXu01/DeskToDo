@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from PyQt6.QtCore import QRectF, Qt, QTimer
+from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
@@ -64,9 +64,13 @@ class ThinProgressBar(QWidget):
 
 
 class ProgressWidget(QWidget):
+    editRequested = pyqtSignal(int)
+
     def __init__(self, config: dict, parent=None):
         super().__init__(parent)
         self._config = config
+        self.setToolTip("双击编辑进度条")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(4, 4, 4, 4)
@@ -87,8 +91,10 @@ class ProgressWidget(QWidget):
                 widget.deleteLater()
         self._rows = []
 
-        for item in self._config.get("items", []):
+        for index, item in enumerate(self._config.get("items", [])):
             row = QWidget()
+            row.setProperty("itemIndex", index)
+            row.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             row.setFixedHeight(ROW_HEIGHT)
             row_layout = QVBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
@@ -109,7 +115,24 @@ class ProgressWidget(QWidget):
             self._layout.addWidget(row)
             self._rows.append((bar, percent_label, item["start"], item["end"]))
 
+        if not self._rows:
+            hint = QLabel("＋  双击添加进度条")
+            hint.setFixedHeight(ROW_HEIGHT)
+            hint.setStyleSheet("color: #ddd; background: transparent; font-size: 13px;")
+            hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self._layout.addWidget(hint)
         self._tick()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mouseDoubleClickEvent(event)
+        event.accept()
+        for i in range(len(self._rows)):
+            row = self._layout.itemAt(i).widget()
+            if row.geometry().contains(event.pos()):
+                self.editRequested.emit(row.property("itemIndex"))
+                return
+        self.editRequested.emit(-1)
 
     def _tick(self) -> None:
         today = date.today()

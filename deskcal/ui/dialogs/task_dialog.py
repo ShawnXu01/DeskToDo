@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Optional, Union
 
-from PyQt6.QtCore import QTime, QTimer
+from PyQt6.QtCore import QTime, QTimer, Qt, QEvent
 from PyQt6.QtGui import QColor, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -17,7 +17,6 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -25,6 +24,9 @@ from PyQt6.QtWidgets import (
 from deskcal.core.calendar_metadata import DEFAULT_CATEGORY
 from deskcal.core.models import DatedTask, FloatingTask, Priority, RecurrenceRule, RecurrenceType
 from deskcal.core.storage import TaskStore
+from deskcal.core.workload import plan
+from deskcal.ui.dialogs.workload_slider import WorkloadSlider
+from deskcal.ui.dialogs.time_edit import SectionTimeEdit
 from deskcal.ui.dialogs.date_field import DateField
 from deskcal.ui.dialogs.mini_calendar_picker import MiniCalendarPicker
 from deskcal.utils.icons import app_icon
@@ -89,6 +91,7 @@ class TaskDialog(QDialog):
         super().__init__(parent)
         self._store = store
         self._existing_task = existing_task
+        self._initial_task = existing_task.to_dict() if existing_task else None
         self._floating = floating or isinstance(existing_task, FloatingTask)
         self._default_date = default_date or date.today()
         self._specific_dates = [self._default_date]
@@ -112,6 +115,18 @@ class TaskDialog(QDialog):
             self._initial_location = self._location_edit.text()
             self._initial_notes = self._notes_edit.toPlainText()
         self.adjustSize()
+        for field in self.findChildren(QWidget):
+            field.installEventFilter(self)
+
+    def eventFilter(self, field, event):
+        if (event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+                and field.window() is self):
+            if not event.isAutoRepeat():
+                self._on_save()
+            return True
+        return super().eventFilter(field, event)
 
     # ---------- UI 构建 ----------
     def _build_ui(self) -> None:
@@ -125,6 +140,7 @@ class TaskDialog(QDialog):
 
         if self._floating:
             self._build_priority_picker(layout)
+            self._build_workload(layout)
         else:
             self._build_category_picker(layout)
             self._build_calendar_fields(layout)
@@ -223,13 +239,13 @@ class TaskDialog(QDialog):
         time_row = QHBoxLayout(self._time_fields)
         time_row.setContentsMargins(0, 0, 0, 0)
         time_row.addWidget(QLabel("开始"))
-        self._start_time_edit = QTimeEdit(QTime(9, 0))
+        self._start_time_edit = SectionTimeEdit(QTime(9, 0))
         self._start_time_edit.setDisplayFormat("HH:mm")
         self._start_time_edit.setAccessibleName("开始时间")
         time_row.addWidget(self._start_time_edit, 1)
         self._has_end_time_check = QCheckBox("结束")
         time_row.addWidget(self._has_end_time_check)
-        self._end_time_edit = QTimeEdit(QTime(10, 0))
+        self._end_time_edit = SectionTimeEdit(QTime(10, 0))
         self._end_time_edit.setDisplayFormat("HH:mm")
         self._end_time_edit.setAccessibleName("结束时间")
         self._end_time_edit.setEnabled(False)
@@ -239,6 +255,7 @@ class TaskDialog(QDialog):
         self._time_fields.hide()
         self._all_day_check.toggled.connect(self._on_all_day_changed)
 
+        self._build_workload(layout)
         layout.addWidget(QLabel("地点"))
         self._location_edit = QLineEdit()
         self._location_edit.setPlaceholderText("选填")
@@ -247,10 +264,57 @@ class TaskDialog(QDialog):
 
         layout.addWidget(QLabel("备注"))
         self._notes_edit = QPlainTextEdit()
-        self._notes_edit.setPlaceholderText("选填")
+        self._notes_edit.setPlaceholderText("选填 · Shift + Enter 换行")
         self._notes_edit.setAccessibleName("备注")
         self._notes_edit.setFixedHeight(88)
         layout.addWidget(self._notes_edit)
+
+    def _build_workload(self, layout):
+        level = self._existing_task.workload_level if self._existing_task else None
+        self._workload = WorkloadSlider(level)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("工作量"))
+        self._estimate = QLabel()
+        self._estimate.setStyleSheet("color: #b7c9df; font-size: 12px;")
+        header.addStretch()
+        header.addWidget(self._estimate)
+        layout.addLayout(header)
+        layout.addWidget(self._workload)
+        self._workload.valueChanged.connect(self._preview_workload)
+        self._name_edit.textChanged.connect(self._preview_workload)
+        if not self._floating:
+            self._category_combo.currentIndexChanged.connect(self._preview_workload)
+            self._all_day_check.toggled.connect(self._preview_workload)
+            self._has_end_time_check.toggled.connect(self._preview_workload)
+            self._start_time_edit.timeChanged.connect(self._preview_workload)
+            self._end_time_edit.timeChanged.connect(self._preview_workload)
+        self._preview_workload()
+
+    def _preview_workload(self):
+        category = start = end = None
+        if not self._floating:
+            category = self._store.calendar.category(self._category_combo.currentData())
+            if not self._all_day_check.isChecked() and self._has_end_time_check.isChecked():
+                start = self._start_time_edit.time().toPyTime()
+                end = self._end_time_edit.time().toPyTime()
+        profile, source = plan(self._name_edit.text().strip(), category, self._workload.level, start, end)
+        def duration(hours):
+            minutes = round(hours * 60)
+            h, m = divmod(minutes, 60)
+            return (f"{h}h" if h else "") + (f"{m}min" if m else "")
+
+        text = f"{source} {duration(profile.hours)}"
+        if profile.lead:
+            text += f" + 准备 {duration(profile.prep_hours)}"
+        text += f"  ·  强度 ×{profile.intensity:g}"
+        self._estimate.setText(text)
+        tip = "自动按名称和类别估算。手动档位只影响此任务的统计，不改变起止时间。"
+        if profile.lead:
+            tip += f" 准备预算分摊至前 {profile.lead} 天，统计时再扣除匹配的复习。"
+        if self._floating:
+            tip = "按名称自动估算或手动选择。无日期待办单独汇总，不计入日历负载。"
+        self._workload.setToolTip(tip)
+        self._workload.setAccessibleDescription(text)
 
     def _on_recurrence_changed(self) -> None:
         recurrence = self._recurrence_combo.currentData()
@@ -333,26 +397,32 @@ class TaskDialog(QDialog):
             return RecurrenceRule(type=rtype, dates=list(self._specific_dates))
         return self._legacy_rule
 
+    def _check_current_task(self) -> bool:
+        # While the editor or confirmation is open, sync and drag can change the task.
+        current = self._store.get_task(self._existing_task.id)
+        if current is None or current.to_dict() != self._initial_task:
+            QMessageBox.warning(self, "记录已更新", "这条记录已更新，请重新打开后再操作。")
+            return False
+        self._existing_task = current
+        return True
+
     def _on_save(self) -> None:
         name = self._name_edit.text().strip()
         if not name:
             QMessageBox.warning(self, "未填写", "请输入任务名称")
             return
-        if self._existing_task is not None:
-            current = self._store.get_task(self._existing_task.id)
-            if current is None or current.to_dict() != self._existing_task.to_dict():
-                QMessageBox.warning(self, "记录已更新", "同步已更新这条记录，请重新打开再编辑。")
-                return
-            self._existing_task = current
+        if self._existing_task is not None and not self._check_current_task():
+            return
 
         if self._floating:
             priority = self._selected_priority()
             if isinstance(self._existing_task, FloatingTask):
                 self._existing_task.name = name
                 self._existing_task.priority = priority
+                self._existing_task.workload_level = self._workload.level
                 self._existing_task.updated_at = datetime.now()
             else:
-                task = FloatingTask.create(name, priority)
+                task = FloatingTask.create(name, priority, workload_level=self._workload.level)
                 self._store.add_floating_task(task)
             self._store.save()
         else:
@@ -377,6 +447,7 @@ class TaskDialog(QDialog):
                 values = {
                     "name": name if self._name_edit.text() != task.name else task.name,
                     "recurrence": rule,
+                    "workload_level": self._workload.level,
                     "start_time": start_time,
                     "end_time": end_time,
                     "location": location.strip() if location != self._initial_location else task.location,
@@ -393,6 +464,7 @@ class TaskDialog(QDialog):
                 task = DatedTask.create(
                     name, calendar.compatible_priority(category_id), rule,
                     start_time=start_time, end_time=end_time, location=location.strip(), notes=notes.strip(),
+                    workload_level=self._workload.level,
                 )
                 if calendar.assign(task, category_id):
                     self._store.save_calendar()
@@ -409,7 +481,7 @@ class TaskDialog(QDialog):
             "确定要删除这条任务吗？此操作不可恢复。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if confirm == QMessageBox.StandardButton.Yes:
+        if confirm == QMessageBox.StandardButton.Yes and self._check_current_task():
             self._store.soft_delete(self._existing_task.id)
             self._store.save()
             self.accept()

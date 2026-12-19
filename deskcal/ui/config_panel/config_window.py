@@ -5,6 +5,7 @@ import json
 from datetime import datetime
 from typing import Callable, Optional
 
+from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtCore import QPoint, QSize, QTimer, Qt
 from PyQt6.QtWidgets import (
     QToolTip,
@@ -28,12 +29,14 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSlider,
     QStackedWidget,
-    QTimeEdit,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
 
 from deskcal import __version__
+from deskcal.ui.config_panel.statistics import StatisticsTab
+from deskcal.ui.config_panel.symbols import navigation_icon, tile
 from deskcal.core.storage import (
     CALENDAR_INTERACTION_CLICK,
     CALENDAR_INTERACTION_SCROLL,
@@ -55,7 +58,8 @@ from deskcal.services import autostart
 from deskcal.services.lunar_holiday import get_holidays_file
 from deskcal.services.sync_manager import SyncManager
 from deskcal.ui.desktop_overlay.widgets.registry import MAIN_PANEL_ID, WIDGET_DEFINITIONS, WidgetConfigStore
-from deskcal.ui.dialogs.date_field import DateField
+from deskcal.ui.config_panel.item_editor import CountdownSettingsDialog, ProgressSettingsDialog
+from deskcal.ui.desktop_overlay.day_tasks import DragHandle
 from deskcal.ui.schedule.schedule_settings import ScheduleSettingsDialog
 from deskcal.ui.style_utils import ElidingLabel
 from deskcal.utils import crypto
@@ -64,56 +68,62 @@ from deskcal.utils.monitor import compute_monitor_signature
 
 CONFIG_WINDOW_QSS = """
 QWidget { color: #f1f2f3; font-size: 13px; }
-QWidget#settingsWindow, QFrame#settingsContent, QDialog { background-color: #191a1c; }
-QFrame#settingsSidebar { background-color: #202123; border-right: 1px solid #303236; }
+QWidget#settingsWindow, QFrame#settingsContent, QDialog { background-color: #1e1e20; }
+QFrame#settingsSidebar { background-color: #2b2c2e; border-right: 1px solid #151516; }
 QLabel { background: transparent; }
 QLabel#settingsBrand { color: #f6f6f7; font-size: 16px; font-weight: 700; }
-QLabel#settingsTitle { color: #ffffff; font-size: 23px; font-weight: 700; }
+QLabel#settingsTitle { color: #ffffff; font-size: 20px; font-weight: 700; }
 QLabel#settingsSectionTitle { color: #f6f6f7; font-size: 14px; font-weight: 600; }
 QLabel#settingsSubtitle, QLabel#widgetDescription { color: #aeb0b5; }
 QLabel#widgetDescription { font-size: 12px; }
 QLabel#settingsValue { color: #e0e2e6; font-weight: 600; }
 QFrame#settingsCard, QFrame#settingsEmpty {
-    background-color: #222326; border: 1px solid #35373c; border-radius: 9px;
+    background-color: #29292c; border: 1px solid #3a3a3e; border-radius: 12px;
 }
-QFrame#settingsDivider { background-color: #35373c; border: none; }
+QFrame#settingsDivider { background-color: #3a3a3e; border: none; }
 QPushButton {
     min-height: 30px; padding: 0 11px;
-    background-color: #2c2e32; border: 1px solid #42454b; border-radius: 6px;
+    background-color: #414145; border: 1px solid #4c4c50; border-radius: 6px;
 }
-QPushButton:hover { background-color: #36393e; border-color: #545961; }
+QPushButton:hover { background-color: #505054; border-color: #545961; }
 QPushButton:focus, QLineEdit:focus, QComboBox:focus { border-color: #538bc9; }
 QPushButton:pressed { background-color: #25272b; }
-QPushButton:checked { background-color: #233f60; border-color: #426a97; color: #edf4ff; }
-QPushButton[primary="true"] { background-color: #205b96; border-color: #407fbd; color: #ffffff; }
-QPushButton[primary="true"]:hover { background-color: #276baf; }
+QPushButton:checked { background-color: #1067ca; border-color: #287de0; color: #edf4ff; }
+QPushButton[primary="true"] { background-color: #087af4; border-color: #2688fa; color: #ffffff; }
+QPushButton[primary="true"]:hover { background-color: #2491ff; }
 QPushButton:disabled, QPushButton[primary="true"]:disabled {
     color: #80838a; background-color: #27282b; border-color: #35373b;
 }
 QPushButton#componentAction { min-height: 26px; padding: 0 8px; }
-QLineEdit, QTimeEdit, QComboBox#desktopPanelPicker {
+QLineEdit, QTimeEdit, QComboBox {
     min-height: 30px; padding: 0 8px;
-    background-color: #1d1e21; border: 1px solid #41444a; border-radius: 6px;
+    background-color: #202023; border: 1px solid #444448; border-radius: 6px;
 }
 QMenu, QComboBox QAbstractItemView { background-color: #27292d; color: #f3f3f3; border: 1px solid #454951; }
 QMenu::item { padding: 6px 24px 6px 12px; }
 QMenu::item:selected, QComboBox QAbstractItemView::item:selected { background-color: #25486f; }
 QMenu::item:disabled { color: #858a92; }
 QListWidget {
-    background-color: #222326; color: #f1f2f3; border: 1px solid #35373c; border-radius: 8px;
+    background-color: #29292c; color: #f1f2f3; border: 1px solid #3a3a3e; border-radius: 8px;
 }
 QListWidget::item { min-height: 33px; padding: 0 8px; }
 QListWidget::item:selected { background-color: #274869; color: white; }
 QListWidget#settingsNav { background: transparent; border: none; }
-QListWidget#settingsNav::item { min-height: 38px; margin: 2px 0; padding: 0 10px; border-radius: 6px; }
-QListWidget#settingsNav::item:hover { background-color: #2b2d30; }
-QListWidget#settingsNav::item:selected { background-color: #253c55; color: #f2f7ff; }
+QListWidget#settingsNav::item { min-height: 35px; margin: 1px 0; padding: 0 9px; border-radius: 9px; }
+QListWidget#settingsNav::item:hover { background-color: #393a3d; }
+QListWidget#settingsNav::item:selected { background-color: #087bfa; color: #f2f7ff; }
 QListWidget#settingsNav::item:focus { border: 1px solid #4c749e; }
-QListWidget#widgetSettingsList { background-color: #222326; }
+QListWidget#widgetSettingsList { background-color: #29292c; }
 QListWidget#widgetSettingsList::item { padding: 0; }
 QListWidget#widgetSettingsList::item:selected { background-color: #2b3d52; }
-QFrame#widgetSettingsRow { border-bottom: 1px solid #35373c; background: transparent; }
-QLabel#dragHandle { color: #a0a4ab; font-size: 17px; }
+QFrame#widgetSettingsRow { border-bottom: 1px solid #3a3a3e; background: transparent; }
+QTabBar::tab {
+    background: #25272b; border: 1px solid #383c43; border-radius: 8px;
+    margin-right: 6px; padding: 6px 12px; color: #c1c7d1;
+}
+QTabBar::tab:selected { background: #505054; border-color: #606064; color: white; }
+QTabBar::tab:hover { border-color: #7bb5f5; }
+QFrame#widgetSettingsRow:hover { background: #282c32; }
 QLabel#previewValue { color: #bfc5ce; font-size: 12px; }
 QScrollArea#settingsPageScroll { background: transparent; border: none; }
 QScrollBar:vertical { background: transparent; width: 8px; }
@@ -121,13 +131,37 @@ QScrollBar::handle:vertical { background: #595d64; border-radius: 4px; min-heigh
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QCheckBox { spacing: 8px; }
-QSlider::groove:horizontal { height: 4px; background: #41444a; border-radius: 2px; }
-QSlider::sub-page:horizontal { background: #4c86c4; border-radius: 2px; }
+QSlider::groove:horizontal { height: 4px; background: #444448; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #1685ff; border-radius: 2px; }
 QSlider::handle:horizontal {
     width: 14px; margin: -5px 0; background: #edf2f9; border: 1px solid #6b9bd1; border-radius: 7px;
 }
+QPushButton#period { min-height: 26px; padding: 0 9px; }
+QDoubleSpinBox { min-height: 24px; background:#3c3c40; border:1px solid #525256; border-radius:6px; padding: 0 6px; }
+QListWidget#settingsNav { font-size:14px; outline:none; }
+QListWidget#settingsNav::item:selected {color:white;}
+QFrame#pageHeader { background:#252527; border-radius:13px; }
 QLabel#settingsCode { background: #1c1d20; color: #e0e4ed; border-radius: 5px; padding: 9px; }
 """
+
+
+class SettingsSwitch(QCheckBox):
+    """Keep QCheckBox signals, hit testing and keyboard support."""
+    def __init__(self, text):
+        super().__init__(text)
+        self.setStyleSheet("QCheckBox::indicator { width:32px; height:20px; background:transparent; border:none; }")
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        y = (self.height()-18)//2
+        painter.setBrush(QColor("#0a84ff" if self.isChecked() else "#606065"))
+        painter.drawRoundedRect(1, y, 30, 18, 9, 9)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(15 if self.isChecked() else 3, y+2, 14, 14)
+        painter.end()
 
 
 def _section_title(text: str) -> QLabel:
@@ -160,22 +194,6 @@ def _settings_divider() -> QFrame:
     divider.setObjectName("settingsDivider")
     divider.setFixedHeight(1)
     return divider
-
-
-def _add_checkable_row(list_widget: QListWidget, text: str) -> QCheckBox:
-    """倒计时/进度条设置列表共用：每行前面加一个复选框，方便批量选中后删除。"""
-    row = QWidget()
-    row_layout = QHBoxLayout(row)
-    row_layout.setContentsMargins(4, 2, 4, 2)
-    checkbox = QCheckBox()
-    label = QLabel(text)
-    row_layout.addWidget(checkbox)
-    row_layout.addWidget(label, 1)
-
-    item = QListWidgetItem()
-    list_widget.addItem(item)
-    list_widget.setItemWidget(item, row)
-    return checkbox
 
 
 class WeatherSettingsDialog(QDialog):
@@ -214,162 +232,6 @@ class WeatherSettingsDialog(QDialog):
         return {"location": self._location_edit.text().strip()}
 
 
-class CountdownSettingsDialog(QDialog):
-    def __init__(self, config: dict, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("倒计时设置")
-        self.setWindowIcon(app_icon())
-        self.setStyleSheet(CONFIG_WINDOW_QSS)
-        self.resize(520, 340)
-        self._items: list[dict] = list(config.get("items", []))
-        self._checkboxes: list[QCheckBox] = []
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(_section_title("倒计时列表"), 1)
-        remove_btn = QPushButton("删除选中")
-        remove_btn.clicked.connect(self._remove_selected)
-        toolbar.addWidget(remove_btn)
-        layout.addLayout(toolbar)
-        self._list_widget = QListWidget()
-        layout.addWidget(self._list_widget, 1)
-
-        entry = _settings_card(layout, "添加倒计时")
-        add_row = QHBoxLayout()
-        self._title_edit = QLineEdit()
-        self._title_edit.setPlaceholderText("标题，如 AAAI 截稿")
-        self._deadline_date_edit = DateField()
-        self._deadline_time_edit = QTimeEdit(datetime.now().time())
-        add_btn = QPushButton("添加")
-        add_btn.clicked.connect(self._add_item)
-        add_row.addWidget(self._title_edit)
-        add_row.addWidget(self._deadline_date_edit)
-        add_row.addWidget(self._deadline_time_edit)
-        add_row.addWidget(add_btn)
-        entry.addLayout(add_row)
-
-        button_row = QHBoxLayout()
-        cancel_btn = QPushButton("取消")
-        cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("保存")
-        save_btn.setProperty("primary", True)
-        save_btn.clicked.connect(self.accept)
-        button_row.addStretch(1)
-        button_row.addWidget(cancel_btn)
-        button_row.addWidget(save_btn)
-        layout.addLayout(button_row)
-
-        self._refresh_list()
-
-    def _refresh_list(self) -> None:
-        self._list_widget.clear()
-        self._checkboxes = [
-            _add_checkable_row(self._list_widget, f"{item['title']} — {item['deadline']}")
-            for item in self._items
-        ]
-
-    def _add_item(self) -> None:
-        title = self._title_edit.text().strip()
-        if not title:
-            return
-        deadline_dt = datetime.combine(self._deadline_date_edit.date(), self._deadline_time_edit.time().toPyTime())
-        deadline_iso = deadline_dt.isoformat()
-        self._items.append({"title": title, "deadline": deadline_iso})
-        self._title_edit.clear()
-        self._refresh_list()
-
-    def _remove_selected(self) -> None:
-        for index in sorted(
-            (i for i, cb in enumerate(self._checkboxes) if cb.isChecked()), reverse=True
-        ):
-            del self._items[index]
-        self._refresh_list()
-
-    def result_config(self) -> dict:
-        return {"items": self._items}
-
-
-class ProgressSettingsDialog(QDialog):
-    def __init__(self, config: dict, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("进度条设置")
-        self.setWindowIcon(app_icon())
-        self.setStyleSheet(CONFIG_WINDOW_QSS)
-        self.resize(520, 340)
-        self._items: list[dict] = list(config.get("items", []))
-        self._checkboxes: list[QCheckBox] = []
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(_section_title("进度条列表"), 1)
-        remove_btn = QPushButton("删除选中")
-        remove_btn.clicked.connect(self._remove_selected)
-        toolbar.addWidget(remove_btn)
-        layout.addLayout(toolbar)
-        self._list_widget = QListWidget()
-        layout.addWidget(self._list_widget, 1)
-
-        entry = _settings_card(layout, "添加进度条")
-        add_row = QHBoxLayout()
-        self._title_edit = QLineEdit()
-        self._title_edit.setPlaceholderText("标题，如 本学期进度")
-        self._start_edit = DateField()
-        self._start_edit.setToolTip("开始日期")
-        self._end_edit = DateField()
-        self._end_edit.setToolTip("结束日期")
-        add_btn = QPushButton("添加")
-        add_btn.clicked.connect(self._add_item)
-        add_row.addWidget(self._title_edit)
-        add_row.addWidget(self._start_edit)
-        add_row.addWidget(self._end_edit)
-        add_row.addWidget(add_btn)
-        entry.addLayout(add_row)
-
-        button_row = QHBoxLayout()
-        cancel_btn = QPushButton("取消")
-        cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("保存")
-        save_btn.setProperty("primary", True)
-        save_btn.clicked.connect(self.accept)
-        button_row.addStretch(1)
-        button_row.addWidget(cancel_btn)
-        button_row.addWidget(save_btn)
-        layout.addLayout(button_row)
-
-        self._refresh_list()
-
-    def _refresh_list(self) -> None:
-        self._list_widget.clear()
-        self._checkboxes = [
-            _add_checkable_row(self._list_widget, f"{item['title']} — {item['start']} ~ {item['end']}")
-            for item in self._items
-        ]
-
-    def _add_item(self) -> None:
-        title = self._title_edit.text().strip()
-        if not title:
-            return
-        start_iso = self._start_edit.date().isoformat()
-        end_iso = self._end_edit.date().isoformat()
-        self._items.append({"title": title, "start": start_iso, "end": end_iso})
-        self._title_edit.clear()
-        self._refresh_list()
-
-    def _remove_selected(self) -> None:
-        for index in sorted(
-            (i for i, cb in enumerate(self._checkboxes) if cb.isChecked()), reverse=True
-        ):
-            del self._items[index]
-        self._refresh_list()
-
-    def result_config(self) -> dict:
-        return {"items": self._items}
-
-
 SETTINGS_DIALOGS = {
     "weather": WeatherSettingsDialog,
     "countdown": CountdownSettingsDialog,
@@ -388,33 +250,12 @@ _WIDGET_DESCRIPTIONS = {
 }
 
 
-class _DragHandle(QLabel):
-    def __init__(self, begin_drag: Callable[[], None], parent=None):
-        super().__init__("⋮⋮", parent)
-        self.setObjectName("dragHandle")
-        self.setToolTip("按住并拖动以调整桌面顺序")
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self._begin_drag = begin_drag
-        self._press_position: Optional[QPoint] = None
+class PanelTabs(QTabBar):
+    def currentData(self):
+        return self.tabData(self.currentIndex())
 
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._press_position = event.position().toPoint()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._press_position is not None:
-            distance = (event.position().toPoint() - self._press_position).manhattanLength()
-            if distance >= QApplication.startDragDistance():
-                self._press_position = None
-                self._begin_drag()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        self._press_position = None
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        super().mouseReleaseEvent(event)
+    def findData(self, key):
+        return next((i for i in range(self.count()) if self.tabData(i) == key), -1)
 
 
 class _WidgetPreview(ElidingLabel):
@@ -468,18 +309,21 @@ class WidgetsTab(QWidget):
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(12)
 
-        panel_card = _settings_card(self._layout)
+        self._active_panel = MAIN_PANEL_ID
+        self._panel_picker = PanelTabs()
+        self._panel_picker.setAccessibleName("桌面面板")
+        self._panel_picker.setDrawBase(False)
+        self._panel_picker.setUsesScrollButtons(True)
+        self._panel_picker.setExpanding(False)
+        self._panel_picker.setElideMode(Qt.TextElideMode.ElideRight)
+        self._panel_picker.currentChanged.connect(self._select_panel)
+        self._layout.addWidget(self._panel_picker)
         panel_row = QHBoxLayout()
         panel_row.setSpacing(8)
-        panel_row.addWidget(_section_title("面板"))
-        self._active_panel = MAIN_PANEL_ID
-        self._panel_picker = QComboBox()
-        self._panel_picker.setObjectName("desktopPanelPicker")
-        self._panel_picker.setAccessibleName("当前桌面面板")
-        self._panel_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._panel_picker.setMinimumContentsLength(12)
-        self._panel_picker.currentIndexChanged.connect(self._select_panel)
-        panel_row.addWidget(self._panel_picker, 1)
+        self._visible = SettingsSwitch("在桌面显示")
+        self._visible.clicked.connect(self._toggle_panel)
+        panel_row.addWidget(self._visible)
+        panel_row.addStretch()
         new_panel = QPushButton("新建面板…")
         new_panel.clicked.connect(self._create_panel)
         panel_row.addWidget(new_panel)
@@ -489,13 +333,14 @@ class WidgetsTab(QWidget):
         menu.addAction("移除面板…", self._remove_panel)
         self._panel_actions.setMenu(menu)
         panel_row.addWidget(self._panel_actions)
-        panel_card.addLayout(panel_row)
+        self._layout.addLayout(panel_row)
+        self._layout.addWidget(_settings_divider())
 
         widgets_header = QHBoxLayout()
         widgets_header.addWidget(_section_title("组件"))
         self._component_count = _settings_caption("")
         widgets_header.addWidget(self._component_count, 1)
-        self._disable_all_button = QPushButton("全部关闭")
+        self._disable_all_button = QPushButton("停用全部组件")
         self._disable_all_button.setToolTip("关闭当前面板的所有组件")
         self._disable_all_button.clicked.connect(self._disable_all)
         widgets_header.addWidget(self._disable_all_button)
@@ -507,16 +352,22 @@ class WidgetsTab(QWidget):
         self._list_pages = QStackedWidget()
         self._list = QListWidget()
         self._list.setObjectName("widgetSettingsList")
-        self._list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
-        self._list.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self._list.setDropIndicatorShown(True)
+        self._list.setAccessibleName("面板组件")
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._list.model().rowsMoved.connect(self._on_rows_moved)
+        self._list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self._list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self._drag_timer = QTimer(self, interval=40)
+        self._drag_timer.timeout.connect(self._scroll_drag)
+        self._marker = QFrame(self)
+        self._marker.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._marker.setStyleSheet("background: rgba(86,162,255,75); border: 1px solid #7bb5ff; border-radius: 2px;")
+        self._marker.hide()
+        self._origin = None
         self._list_pages.addWidget(self._list)
         empty = QFrame()
         empty.setObjectName("settingsEmpty")
         empty_layout = QVBoxLayout(empty)
-        empty_layout.addWidget(_settings_caption("当前面板还没有组件。"), alignment=Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(_settings_caption("点击「添加组件」从其他面板移入。"), alignment=Qt.AlignmentFlag.AlignCenter)
         self._list_pages.addWidget(empty)
         self._layout.addWidget(self._list_pages, 1)
 
@@ -527,21 +378,28 @@ class WidgetsTab(QWidget):
         if self._active_panel not in panels:
             self._active_panel = MAIN_PANEL_ID
         self._panel_picker.blockSignals(True)
-        self._panel_picker.clear()
+        while self._panel_picker.count():
+            self._panel_picker.removeTab(0)
         for panel_id, name in panels.items():
-            self._panel_picker.addItem(name, panel_id)
+            items = [WIDGET_DEFINITIONS[i.type_id].display_name for i in self._store.items if i.panel_id == panel_id]
+            state = "已隐藏" if panel_id in self._store.hidden_panels else str(len(items))
+            tab = self._panel_picker.addTab(f"{name.replace('&', '&&')}  ·  {state}")
+            self._panel_picker.setTabData(tab, panel_id)
+            self._panel_picker.setTabToolTip(tab, name + "  /  " + ("、".join(items) or "空面板"))
+        self._visible.setChecked(self._active_panel not in self._store.hidden_panels)
         self._panel_picker.setCurrentIndex(self._panel_picker.findData(self._active_panel))
         self._panel_picker.blockSignals(False)
-        self._panel_actions.setEnabled(self._active_panel != MAIN_PANEL_ID)
+        self._panel_actions.setVisible(self._active_panel != MAIN_PANEL_ID)
         indices = [i for i, item in enumerate(self._store.items) if item.panel_id == self._active_panel]
         enabled_count = len(self._store.enabled_items(self._active_panel))
         self._component_count.setText(f"{enabled_count} 个已启用 / 共 {len(indices)} 个" if indices else "")
         self._disable_all_button.setEnabled(bool(enabled_count))
         self._set_add_items_menu(panels)
+        scroll = self._list.verticalScrollBar().value()
         self._list.clear()
         self._list_pages.setCurrentIndex(0 if indices else 1)
 
-        for index in indices:
+        for position, index in enumerate(indices):
             instance = self._store.items[index]
             definition = WIDGET_DEFINITIONS[instance.type_id]
 
@@ -557,8 +415,17 @@ class WidgetsTab(QWidget):
             item.setSizeHint(QSize(0, 60))
             self._list.addItem(item)
 
-            drag_handle = _DragHandle(lambda list_item=item: self._begin_drag(list_item))
+            drag_handle = DragHandle(definition.display_name)
+            drag_handle.setToolTip("拖动排序或拖到上方面板 · ↑ ↓ 微调")
+            drag_handle.pressed.connect(self._start_drag)
+            drag_handle.moved.connect(self._preview_drag)
+            drag_handle.cancelled.connect(self._cancel_drag)
+            drag_handle.released.connect(lambda point, pos=position: self._drop(pos, point))
+            drag_handle.shiftRequested.connect(lambda delta, pos=position: self._reorder(pos, pos + delta))
             row_layout.addWidget(drag_handle)
+            symbol = QLabel()
+            symbol.setPixmap(tile(instance.type_id, 27))
+            row_layout.addWidget(symbol)
 
             enabled_checkbox = QPushButton("已启用" if instance.enabled else "已关闭")
             enabled_checkbox.setObjectName("componentAction")
@@ -581,26 +448,37 @@ class WidgetsTab(QWidget):
             row_layout.addWidget(_WidgetPreview(instance.type_id, instance.config))
             row_layout.addWidget(enabled_checkbox)
 
-            if len(panels) > 1 or definition.configurable:
-                manage = QPushButton("管理" if len(panels) > 1 else "设置")
-                manage.setObjectName("componentAction")
-                manage.setFixedWidth(68)
-                manage.setAccessibleName(f"管理{definition.display_name}")
-                if len(panels) > 1:
-                    menu = QMenu(manage)
-                    if definition.configurable:
-                        menu.addAction("设置", lambda _checked=False, i=index: self._open_settings(i))
-                    move_menu = menu.addMenu("移动到")
-                    for panel_id, name in panels.items():
-                        if panel_id != self._active_panel:
-                            move_menu.addAction(name, lambda _checked=False, i=index, target=panel_id: self._move_widget(i, target))
-                    manage.setMenu(menu)
-                else:
-                    manage.clicked.connect(lambda _checked=False, i=index: self._open_settings(i))
-                row_layout.addWidget(manage)
+            if definition.configurable:
+                edit = QPushButton("编辑")
+                edit.setObjectName("componentAction")
+                edit.setAccessibleName(f"编辑{definition.display_name}")
+                edit.clicked.connect(lambda _, i=index: self._open_settings(i))
+                row_layout.addWidget(edit)
             else:
-                row_layout.addSpacing(68)
+                row_layout.addSpacing(44)
+            move = QPushButton("移动")
+            move.setObjectName("componentAction")
+            move.setAccessibleName(f"移动{definition.display_name}")
+            menu = QMenu(move)
+            for panel_id, name in panels.items():
+                if panel_id != self._active_panel:
+                    menu.addAction(f"移至 {name}", lambda _=False, i=index, key=panel_id: self._move_widget(i, key))
+            if not menu.isEmpty():
+                menu.addSeparator()
+            menu.addAction("上移", lambda _=False, pos=position: self._reorder(pos, pos - 1)).setEnabled(position > 0)
+            menu.addAction("下移", lambda _=False, pos=position: self._reorder(pos, pos + 1)).setEnabled(position + 1 < len(indices))
+            move.setMenu(menu)
+            row_layout.addWidget(move)
             self._list.setItemWidget(item, row)
+        self._list.doItemsLayout()
+        self._list.verticalScrollBar().setValue(scroll)
+
+    def _toggle_panel(self, checked):
+        if checked:
+            self._store.hidden_panels.discard(self._active_panel)
+        else:
+            self._store.hidden_panels.add(self._active_panel)
+        self._save_and_refresh()
 
     def _select_panel(self) -> None:
         self._active_panel = self._panel_picker.currentData() or MAIN_PANEL_ID
@@ -646,22 +524,92 @@ class WidgetsTab(QWidget):
         self._move_widget(index, self._active_panel)
 
     def _move_widget(self, index: int, panel_id: str) -> None:
-        self._store.items[index].panel_id = panel_id
+        item = self._store.items[index]
+        if item.panel_id != panel_id:
+            self._store.items.remove(item)
+            item.panel_id = panel_id
+            self._store.items.append(item)
+        self._active_panel = panel_id
         self._save_and_refresh()
+        self._focus_widget(item.type_id)
 
-    def _begin_drag(self, item: QListWidgetItem) -> None:
-        self._list.setCurrentItem(item)
-        self._list.startDrag(Qt.DropAction.MoveAction)
+    def _start_drag(self, point):
+        self._origin = point
 
-    def _on_rows_moved(self, *_args) -> None:
-        type_ids = [
-            self._list.item(index).data(Qt.ItemDataRole.UserRole)
-            for index in range(self._list.count())
-        ]
-        self._store.reorder(type_ids, self._active_panel)
-        self._store.save()
-        self._on_changed()
-        QTimer.singleShot(0, self.render)
+    def _cancel_drag(self):
+        self._marker.hide()
+        self._drag_timer.stop()
+        self._origin = None
+
+    def _scroll_drag(self):
+        viewport = self._list.viewport()
+        point = viewport.mapFromGlobal(self._drag_point)
+        if viewport.rect().contains(point):
+            bar = self._list.verticalScrollBar()
+            if point.y() < 16:
+                bar.setValue(bar.value() - 8)
+            elif point.y() > viewport.height() - 16:
+                bar.setValue(bar.value() + 8)
+            else:
+                return
+            self._preview_drag(self._drag_point)
+
+    def _destination(self, point):
+        tabs = self._panel_picker
+        tab = tabs.tabAt(tabs.mapFromGlobal(point))
+        if tab >= 0 and tab != tabs.currentIndex():
+            return tabs.tabData(tab), tabs.tabRect(tab).translated(tabs.mapTo(self, QPoint()))
+        viewport = self._list.viewport()
+        local = viewport.mapFromGlobal(point)
+        if not viewport.rect().contains(local):
+            return None, None
+        row = self._list.indexAt(local).row()
+        if row < 0:
+            row = self._list.count() - 1
+        if row < 0:
+            return None, None
+        rect = self._list.visualItemRect(self._list.item(row))
+        after = local.y() > rect.center().y()
+        rect.moveTop(rect.bottom() - 2 if after else rect.top())
+        rect.setHeight(3)
+        return row + int(after), rect.translated(viewport.mapTo(self, QPoint()))
+
+    def _preview_drag(self, point):
+        if self._origin is None or (point - self._origin).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._drag_point = point
+        if not self._drag_timer.isActive():
+            self._drag_timer.start()
+        _, rect = self._destination(point)
+        if rect is None:
+            self._marker.hide()
+            return
+        self._marker.setGeometry(rect)
+        self._marker.show()
+        self._marker.raise_()
+
+    def _drop(self, position, point):
+        origin = self._origin
+        self._cancel_drag()
+        if origin is None or (point - origin).manhattanLength() < QApplication.startDragDistance():
+            return
+        target, _ = self._destination(point)
+        if isinstance(target, str):
+            key = self._list.item(position).data(Qt.ItemDataRole.UserRole)
+            index = next(i for i, item in enumerate(self._store.items) if item.type_id == key)
+            self._move_widget(index, target)
+        elif target is not None:
+            self._reorder(position, target - int(target > position))
+
+    def _reorder(self, position, target):
+        if position == target or not 0 <= target < self._list.count():
+            return
+        keys = [self._list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self._list.count())]
+        key = keys.pop(position)
+        keys.insert(target, key)
+        self._store.reorder(keys, self._active_panel)
+        self._save_and_refresh()
+        self._focus_widget(key)
 
     def _toggle_enabled(self, index: int, checked: bool) -> None:
         self._store.set_enabled(index, checked)
@@ -689,25 +637,36 @@ class WidgetsTab(QWidget):
         if self._active_panel != panel_id:
             self._active_panel = panel_id
             self.render()
+        self._focus_widget(type_id)
+        if WIDGET_DEFINITIONS[type_id].configurable:
+            self._open_settings(index)
+
+    def _focus_widget(self, type_id):
         for row in range(self._list.count()):
             item = self._list.item(row)
             if item.data(Qt.ItemDataRole.UserRole) == type_id:
                 self._list.setCurrentItem(item)
                 self._list.scrollToItem(item)
+                self._list.itemWidget(item).findChild(DragHandle).setFocus()
                 break
-        if WIDGET_DEFINITIONS[type_id].configurable:
-            self._open_settings(index)
 
     def _open_settings(self, index: int) -> None:
         instance = self._store.items[index]
         dialog_class = SETTINGS_DIALOGS.get(instance.type_id)
         if dialog_class is None:
             return
-        dialog = dialog_class(instance.config, parent=self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self._store.update_config(index, dialog.result_config())
-            self._store.save()
-            self._on_changed()
+        def changed(config):
+            instance.config = config
+            self._save_and_refresh()
+
+        if instance.type_id in ("countdown", "progress"):
+            dialog = dialog_class(instance.config, parent=self, on_change=changed)
+            dialog.exec()
+        else:
+            dialog = dialog_class(instance.config, parent=self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                changed(dialog.result_config())
+        dialog.deleteLater()
 
 
 class UISettingsTab(QWidget):
@@ -843,7 +802,7 @@ class UISettingsTab(QWidget):
         appearance.addWidget(_settings_caption("每块显示器单独记忆字号，月历移到另一块屏幕时自动切换。"))
 
         startup = _settings_card(layout, "启动")
-        self._autostart_checkbox = QCheckBox("开机自动启动")
+        self._autostart_checkbox = SettingsSwitch("开机自动启动")
         self._autostart_checkbox.setChecked(load_appearance()["autostart_enabled"])
         self._autostart_checkbox.toggled.connect(self._on_autostart_toggled)
         startup.addWidget(self._autostart_checkbox)
@@ -1186,7 +1145,7 @@ class CalendarCategoriesTab(QWidget):
             name = QLineEdit()
             name.setAccessibleName(f"类别名称：{category.name}")
             row.addWidget(name, 1)
-            enabled = QCheckBox("启用")
+            enabled = SettingsSwitch("启用")
             enabled.setAccessibleName(f"启用：{category.name}")
             row.addWidget(enabled)
             self._fields[category.id] = name, enabled
@@ -1234,7 +1193,7 @@ class CalendarCategoriesTab(QWidget):
 
 class ConfigWindow(QWidget):
     _PAGE_INFO = [
-        ("桌面组件", "选择面板，然后添加、调整顺序或移动组件。"),
+        ("桌面组件", "拖动六点手柄调整顺序，或拖到上方其他面板。更改自动保存。"),
         ("月历与外观", "调整翻月方式、面板背景、字号和开机启动。"),
         ("数据同步", "通过 GitHub Gist 在设备间同步待办任务。"),
         ("节假日信息", "更新月历上的年度节假日和特定日期。"),
@@ -1268,7 +1227,7 @@ class ConfigWindow(QWidget):
         self.setWindowIcon(app_icon())
         self.setWindowFlags(Qt.WindowType.Window)
         self.setObjectName("settingsWindow")
-        self.resize(900, 630)
+        self.resize(986, 740)
         self.setMinimumSize(760, 520)
         self.setStyleSheet(CONFIG_WINDOW_QSS)
 
@@ -1278,16 +1237,16 @@ class ConfigWindow(QWidget):
 
         sidebar = QFrame()
         sidebar.setObjectName("settingsSidebar")
-        sidebar.setFixedWidth(172)
+        sidebar.setFixedWidth(194)
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(13, 22, 13, 14)
+        sidebar_layout.setContentsMargins(10, 22, 10, 14)
         sidebar_layout.setSpacing(0)
 
         brand_row = QHBoxLayout()
         brand_row.setContentsMargins(6, 0, 0, 0)
         brand_row.setSpacing(8)
         icon = QLabel()
-        icon.setPixmap(app_icon().pixmap(29, 29))
+        icon.setPixmap(app_icon().pixmap(37, 37))
         brand_row.addWidget(icon)
         brand = QLabel("DeskToDo")
         brand.setObjectName("settingsBrand")
@@ -1301,7 +1260,10 @@ class ConfigWindow(QWidget):
         self._page_info = list(self._PAGE_INFO)
         if task_store is not None:
             self._page_info.insert(-1, ("日程类别", "重命名或停用预设类别。停用后，已有日程仍显示该类别。"))
-        self._nav_list.addItems([title for title, _subtitle in self._page_info])
+            self._page_info.insert(-1, ("统计分析", "查看日程分布、预计投入和每日负载。"))
+        self._nav_list.setIconSize(QSize(23, 23))
+        for title, _ in self._page_info:
+            self._nav_list.addItem(QListWidgetItem(navigation_icon(title), title))
         self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sidebar_layout.addWidget(self._nav_list)
         layout.addWidget(sidebar)
@@ -1309,17 +1271,23 @@ class ConfigWindow(QWidget):
         content = QFrame()
         content.setObjectName("settingsContent")
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(26, 21, 24, 19)
+        content_layout.setContentsMargins(19, 16, 18, 16)
         content_layout.setSpacing(6)
 
+        header = QFrame()
+        header.setObjectName("pageHeader")
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(10, 12, 10, 13)
+        header_layout.setSpacing(3)
+        self._page_symbol = QLabel()
         self._page_title = QLabel()
         self._page_title.setObjectName("settingsTitle")
-        content_layout.addWidget(self._page_title)
         self._page_subtitle = _settings_caption("")
-        content_layout.addWidget(self._page_subtitle)
-        content_layout.addSpacing(4)
-        content_layout.addWidget(_settings_divider())
-        content_layout.addSpacing(5)
+        for field in (self._page_symbol, self._page_title, self._page_subtitle):
+            field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            header_layout.addWidget(field)
+        content_layout.addWidget(header)
+        content_layout.addSpacing(6)
 
         self._stack = QStackedWidget()
         content_layout.addWidget(self._stack, 1)
@@ -1350,14 +1318,18 @@ class ConfigWindow(QWidget):
         if task_store is not None:
             self._categories_tab = CalendarCategoriesTab(task_store, on_categories_changed or (lambda: None))
             pages.insert(-1, self._categories_tab)
+            pages.insert(-1, StatisticsTab(task_store))
         for page in pages:
             page.layout().setContentsMargins(0, 0, 3, 2)
             scroll = QScrollArea()
             scroll.setObjectName("settingsPageScroll")
-            scroll.viewport().setStyleSheet("background: #191a1c;")
+            scroll.viewport().setStyleSheet("QWidget#qt_scrollarea_viewport {background: #1e1e20;}")
+            if isinstance(page, StatisticsTab):
+                page.scrollToPeriod.connect(scroll.verticalScrollBar().setValue)
             scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             scroll.setWidget(page)
+            page.setAutoFillBackground(False)
             self._stack.addWidget(scroll)
 
         self._nav_list.currentRowChanged.connect(self._on_page_changed)
@@ -1372,6 +1344,7 @@ class ConfigWindow(QWidget):
             self._monitor_tab.refresh_layouts()
         self.refresh_categories()
         title, subtitle = self._page_info[index]
+        self._page_symbol.setPixmap(tile(title, 43))
         self._page_title.setText(title)
         self._page_subtitle.setText(subtitle)
         self._page_subtitle.setVisible(bool(subtitle))
