@@ -1,4 +1,4 @@
-"""和风天气服务：JWT 鉴权（凭证内置，用户只需配置城市定位）+ 实时天气查询。
+"""和风天气服务：JWT 鉴权（优先读取当前用户的凭证）+ 实时天气查询。
 
 网络请求由调用方负责放到后台线程执行，本模块本身不做线程切换；
 失败时静默返回 None，调用方应保留上一次的展示数据，不弹错误。
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,8 +16,10 @@ from typing import Optional
 import requests
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-PROJECT_ID = "2JKQM9X634"
-KID = "C6H2HVUXQC"
+from deskcal.core.storage import get_data_dir
+
+PROJECT_ID = os.environ.get("DESKTODO_QWEATHER_PROJECT_ID", "2JKQM9X634")
+KID = os.environ.get("DESKTODO_QWEATHER_KID", "C6H2HVUXQC")
 PRIVATE_KEY_PATH = Path(__file__).resolve().parent.parent.parent / "secrets" / "qweather" / "ed25519-private.pem"
 
 API_URL = "https://devapi.qweather.com/v7/weather/now"
@@ -55,7 +58,9 @@ def _build_jwt() -> str:
     payload_b64 = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
 
-    private_key = load_pem_private_key(PRIVATE_KEY_PATH.read_bytes(), password=None)
+    user_key = get_data_dir() / "secrets" / "qweather" / "ed25519-private.pem"
+    key_path = user_key if user_key.is_file() else PRIVATE_KEY_PATH
+    private_key = load_pem_private_key(key_path.read_bytes(), password=None)
     signature = private_key.sign(signing_input)
     return f"{header_b64}.{payload_b64}.{_b64url(signature)}"
 

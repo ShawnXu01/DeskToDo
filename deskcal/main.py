@@ -9,8 +9,7 @@ import sys
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
-from deskcal.core.storage import TaskStore, load_appearance
-from deskcal.services import autostart
+from deskcal.core.storage import TaskStore
 from deskcal.services.lunar_holiday import ensure_default_holidays_seeded
 from deskcal.services.schedule_reminder import ScheduleReminderService
 from deskcal.services.single_instance import SingleInstance
@@ -50,8 +49,8 @@ def main() -> None:
     store.load()
 
     window = OverlayWindow(store)
-    window.show()
-    app.aboutToQuit.connect(window.persist_geometry)
+    window.set_desktop_visible(True)
+    app.aboutToQuit.connect(window.persist_all_geometry)
 
     tray = TrayIcon(window)
     tray.show()
@@ -61,11 +60,6 @@ def main() -> None:
     reminders = ScheduleReminderService(tray.show_course_reminder, parent=tray)
     reminders.start()
     QTimer.singleShot(700, window.maybe_start_guided_tour)
-
-    if load_appearance()["autostart_enabled"]:
-        autostart.enable_autostart()
-    else:
-        autostart.disable_autostart()
 
     exit_code = app.exec()
     single_instance.close()

@@ -2,9 +2,9 @@
 ; 编译前需要先用 PyInstaller 把 dist\DeskToDo 目录打好（见 desktodo.spec）
 
 #define MyAppName "DeskToDo"
-#define MyAppVersion "1.8"
+#define MyAppVersion "2.2.1"
 #define MyAppExeName "DeskToDo.exe"
-#define MyAppIconName "DeskToDo-v1.8.ico"
+#define MyAppIconName "DeskToDo-v" + MyAppVersion + ".ico"
 
 [Setup]
 AppId={{8F2C9C9C-2B9B-4B3C-9B2A-DESKTODO0001}}
@@ -40,6 +40,7 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppIconName}"; Tasks: desktopicon
 
 [Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "DeskCal"; Flags: deletevalue; Tasks: not autostart
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DeskCal"; ValueData: """{app}\{#MyAppExeName}"" --background"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]

@@ -27,7 +27,7 @@ class OnboardingWizard(QDialog):
         self._token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         layout.addWidget(self._token_edit)
 
-        layout.addWidget(QLabel("城市定位（经度,纬度 或 和风天气 LocationID，可留空）"))
+        layout.addWidget(QLabel("城市定位（可选，需另配和风天气凭证）"))
         self._city_edit = QLineEdit()
         layout.addWidget(self._city_edit)
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Optional
 
-from PyQt6.QtCore import QThread, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -55,6 +55,8 @@ class _WeatherFetchThread(QThread):
 
     def run(self) -> None:
         now = get_current_weather(self._location)
+        if self.isInterruptionRequested():
+            return
         forecast = get_forecast(self._location)
         self.fetched.emit(now, forecast)
 
@@ -185,8 +187,30 @@ class WeatherWidget(QWidget):
         self._relative_time_timer.timeout.connect(self._update_relative_time_label)
         self._relative_time_timer.start(RELATIVE_TIME_TICK_MS)
 
+        QCoreApplication.instance().aboutToQuit.connect(self._shutdown)
         self._refresh()
         self._fetch_city_name()
+
+    def _shutdown(self) -> None:
+        # During shutdown the event loop cannot defer parent deletion until
+        # network requests finish, unlike ordinary widget retirement.
+        for thread in (self._thread, self._city_thread):
+            if thread is not None and thread.isRunning():
+                thread.requestInterruption()
+                thread.wait()
+
+    def retire(self) -> None:
+        self.hide()
+        self._timer.stop()
+        self._relative_time_timer.stop()
+        for thread in (self._thread, self._city_thread):
+            if thread is not None:
+                thread.finished.connect(self._delete_when_idle)
+        self._delete_when_idle()
+
+    def _delete_when_idle(self) -> None:
+        if not any(thread is not None and thread.isRunning() for thread in (self._thread, self._city_thread)):
+            self.deleteLater()
 
     def _fetch_city_name(self) -> None:
         location = self._config.get("location")

@@ -125,3 +125,24 @@ def test_reorder_rejects_incomplete_order(tmp_store):
 
     with pytest.raises(ValueError, match="必须完整"):
         tmp_store.reorder(["clock", "weather"])
+
+
+def test_panel_reorder_visibility_and_removal_preserve_settings(tmp_store):
+    tmp_store.load()
+    panel = tmp_store.create_panel("课程进度")
+    tmp_store.hidden_panels.add(panel)
+    for item in tmp_store.items:
+        if item.type_id in ("countdown", "progress"):
+            item.panel_id = panel
+    tmp_store.reorder(["progress", "countdown"], panel)
+    tmp_store.save()
+    tmp_store.load()
+    assert [item.type_id for item in tmp_store.enabled_items(panel)] == ["progress", "countdown"]
+    assert tmp_store.hidden_panels == {panel}
+    tmp_store.remove_panel(panel)
+    tmp_store.save()
+    tmp_store.load()
+    assert not tmp_store.component_panels and not tmp_store.hidden_panels
+    returned = [item for item in tmp_store.items if item.type_id in ("progress", "countdown")]
+    assert len(returned) == 2
+    assert all(item.panel_id == "main" and not item.enabled and item.config == {"items": []} for item in returned)

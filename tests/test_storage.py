@@ -186,3 +186,58 @@ def test_main_tour_version_is_independent_and_persisted(tmp_path, monkeypatch):
 def test_main_tour_rejects_invalid_version():
     with pytest.raises(ValueError):
         storage.mark_main_tour_completed(0)
+
+
+def test_task_extensions_survive_storage_and_movement(tmp_store):
+    task = _make_dated_task().to_dict()
+    task["recurrence"]["extension"] = ["value"]
+    task["future"] = {"version": 8}
+    task["completed_dates"] = ["2026-06-20"]
+    floating = dict(FloatingTask.create("test", Priority.WHITE).to_dict(), extension=True)
+    tmp_store.load_tasks_payload({"dated_tasks": [task], "floating_tasks": [floating], "schema": 4})
+    assert tmp_store.move_occurrence(task["id"], date(2026, 6, 20), date(2026, 6, 21), 0)
+    tmp_store.load()
+    result = tmp_store.tasks_payload()
+    assert result["schema"] == 4
+    assert result["floating_tasks"] == [floating]
+    restored, = result["dated_tasks"]
+    assert restored["future"] == task["future"]
+    assert restored["completed_dates"] == task["completed_dates"]
+    assert restored["recurrence"]["extension"] == ["value"]
+
+
+def test_save_layout_keeps_all_panels_and_preferences(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "get_window_state_file", lambda: tmp_path / "window_state.json")
+    storage.save_calendar_font_scale("monitor", 120)
+    panels = {"first": [0, 20, 300, 200], "second": [0, 240, 300, 200]}
+    storage.save_window_geometry("monitor", 320, 20, 1000, 800, 0, 0.5, False, component_geometries=panels)
+    profiles, saved = storage.list_desktop_layouts()
+    assert profiles["monitor"]["layout_version"] == 2
+    assert saved == {key: {"monitor": value} for key, value in panels.items()}
+    assert storage.load_calendar_font_scale("monitor") == 120
+    storage.remove_component_panel_geometry("first")
+    assert storage.load_component_panel_geometry("first", "monitor") is None
+    assert storage.load_component_panel_geometry("second", "monitor") == panels["second"]
+
+
+def test_local_legacy_omissions_survive_save_until_explicit_edit(tmp_store):
+    from deskcal.core.sync import merge_payloads
+
+    for key, task in (("dated_tasks", _make_dated_task()),
+                      ("floating_tasks", FloatingTask.create("old", Priority.WHITE))):
+        remote = dict(task.to_dict(), workload_level=4)
+        legacy = dict(remote, updated_at=(task.updated_at + timedelta(minutes=1)).isoformat())
+        for name in ("workload_level", "start_time", "end_time", "notes", "location"):
+            legacy.pop(name, None)
+        tmp_store.load_tasks_payload({key: [legacy]})
+        tmp_store.save()
+        tmp_store.load()
+        local = tmp_store.tasks_payload()
+        assert local[key] == [legacy]
+        assert merge_payloads(local, {key: [remote]})[key] == [dict(remote, updated_at=legacy["updated_at"])]
+        edited = tmp_store.get_task(task.id)
+        edited.workload_level = 2
+        tmp_store.save()
+        edited.workload_level = None
+        tmp_store.save()
+        assert tmp_store.tasks_payload()[key][0]["workload_level"] is None

@@ -1,6 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# 打包成单目录 (onedir) 应用：deskcal/assets 和 secrets/qweather 私钥一并打入。
-# 私钥打包是有意为之的选择（项目只给身边几个人用，不计划大规模公开分发）。
+# Weather credentials are supplied in the user data directory.
 from pathlib import Path
 import sys
 
@@ -28,7 +27,6 @@ a = Analysis(
     binaries=conda_runtime_binaries,
     datas=[
         ("deskcal/assets", "deskcal/assets"),
-        ("secrets/qweather", "secrets/qweather"),
     ],
     hiddenimports=[],
     hookspath=[],

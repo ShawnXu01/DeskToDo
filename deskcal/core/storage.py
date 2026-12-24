@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
+from .calendar_metadata import CalendarMetadata
 from .models import DatedTask, FloatingTask
 
 APP_DIR_NAME = "DeskCal"
@@ -58,7 +60,12 @@ def load_appearance() -> dict:
     data.setdefault("panel_alpha", DEFAULT_PANEL_ALPHA)
     data.setdefault("config_panel_alpha", DEFAULT_CONFIG_PANEL_ALPHA)
     data.setdefault("config_background_path", None)
-    data.setdefault("autostart_enabled", True)
+    if sys.platform == "win32":
+        from deskcal.services.autostart import is_enabled
+
+        data["autostart_enabled"] = is_enabled()
+    else:
+        data.setdefault("autostart_enabled", False)
     return data
 
 
@@ -136,8 +143,14 @@ def normalize_calendar_font_scale(value) -> int:
 
 
 def list_window_profiles() -> dict[str, dict]:
-    """返回 {显示器签名: 几何信息}，给设置面板的"显示屏设置"页展示用。"""
+    """主面板按显示器组合保存的几何信息。"""
     return _load_window_state_payload()["profiles"]
+
+
+def list_desktop_layouts() -> tuple[dict[str, dict], dict[str, dict[str, list[int]]]]:
+    """一次读取主面板与独立面板的布局记录。"""
+    payload = _load_window_state_payload()
+    return payload["profiles"], payload.get("component_panels", {})
 
 
 def load_window_geometry(signature: str) -> Optional[dict]:
@@ -171,6 +184,8 @@ def save_window_geometry(
     left_area_width: int,
     left_top_ratio: float,
     left_split_manual: bool,
+    *,
+    component_geometries: dict[str, list[int]] | None = None,
 ) -> None:
     payload = _load_window_state_payload()
     payload["profiles"][signature] = {
@@ -181,8 +196,33 @@ def save_window_geometry(
         "left_area_width": left_area_width,
         "left_top_ratio": left_top_ratio,
         "left_split_manual": left_split_manual,
+        "layout_version": 2,
     }
+    if component_geometries:
+        panels = payload.setdefault("component_panels", {})
+        for panel_id, geometry in component_geometries.items():
+            panels.setdefault(panel_id, {})[signature] = geometry
     atomic_write_json(get_window_state_file(), payload)
+
+
+def load_component_panel_geometry(panel_id: str, signature: str) -> list[int] | None:
+    panels = _load_window_state_payload().get("component_panels", {})
+    return panels.get(panel_id, {}).get(signature)
+
+
+def save_component_panel_geometry(panel_id: str, signature: str, geometry: list[int]) -> None:
+    payload = _load_window_state_payload()
+    panel = payload.setdefault("component_panels", {}).setdefault(panel_id, {})
+    panel[signature] = geometry
+    atomic_write_json(get_window_state_file(), payload)
+
+
+def remove_component_panel_geometry(panel_id: str) -> None:
+    payload = _load_window_state_payload()
+    panels = payload.get("component_panels", {})
+    if panel_id in panels:
+        del panels[panel_id]
+        atomic_write_json(get_window_state_file(), payload)
 
 
 def atomic_write_json(path: Path, payload: dict) -> None:
@@ -204,29 +244,76 @@ class TaskStore:
 
     def __init__(self, file_path: Optional[Path] = None):
         self.file_path = file_path or get_tasks_file()
+        self.calendar_path = self.file_path.with_name("calendar_metadata.json")
+        self.calendar = CalendarMetadata()
+        self._extra_fields: dict = {}
+        self._missing_details: dict[str, set[str]] = {}
         self.dated_tasks: dict[str, DatedTask] = {}
         self.floating_tasks: dict[str, FloatingTask] = {}
 
     def load(self) -> None:
-        self.dated_tasks = {}
-        self.floating_tasks = {}
-        if not self.file_path.exists():
-            return
-        with open(self.file_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        for item in raw.get("dated_tasks", []):
-            task = DatedTask.from_dict(item)
-            self.dated_tasks[task.id] = task
-        for item in raw.get("floating_tasks", []):
-            task = FloatingTask.from_dict(item)
-            self.floating_tasks[task.id] = task
+        self.load_tasks_payload(json.loads(self.file_path.read_text(encoding="utf-8")) if self.file_path.exists() else {})
+        metadata = json.loads(self.calendar_path.read_text(encoding="utf-8")) if self.calendar_path.exists() else {}
+        self.calendar = CalendarMetadata(metadata)
+
+    def load_tasks_payload(self, payload: dict) -> None:
+        dated = {item["id"]: DatedTask.from_dict(item) for item in payload.get("dated_tasks", [])}
+        floating = {item["id"]: FloatingTask.from_dict(item) for item in payload.get("floating_tasks", [])}
+
+        # A missing 1.8 field must not turn into an explicit clear on first sync.
+        details = {"workload_level", "start_time", "end_time", "location", "notes"}
+        self._missing_details = {
+            item["id"]: fields.difference(item)
+            for key, fields in (("dated_tasks", details), ("floating_tasks", {"workload_level"}))
+            for item in payload.get(key, [])
+        }
+        self.dated_tasks, self.floating_tasks = dated, floating
+        self._extra_fields = {
+            key: value for key, value in payload.items()
+            if key not in ("dated_tasks", "floating_tasks", "calendar_metadata")
+        }
+
+    def _task_record(self, task: DatedTask | FloatingTask) -> dict:
+        record = task.to_dict()
+        for key in self._missing_details.get(task.id, ()):
+            if record[key] in (None, ""):
+                del record[key]
+        return record
+
+    def tasks_payload(self) -> dict:
+        return {
+            **self._extra_fields,
+            "dated_tasks": [self._task_record(t) for t in self.dated_tasks.values()],
+            "floating_tasks": [self._task_record(t) for t in self.floating_tasks.values()],
+        }
 
     def save(self) -> None:
-        payload = {
-            "dated_tasks": [t.to_dict() for t in self.dated_tasks.values()],
-            "floating_tasks": [t.to_dict() for t in self.floating_tasks.values()],
-        }
+        payload = self.tasks_payload()
         atomic_write_json(self.file_path, payload)
+        # Once written, a subsequent empty value is an intentional reset.
+        for group in ("dated_tasks", "floating_tasks"):
+            for record in payload[group]:
+                missing = self._missing_details.get(record["id"])
+                if missing:
+                    missing.difference_update(record)
+
+    def save_calendar(self) -> None:
+        atomic_write_json(self.calendar_path, self.calendar.to_dict())
+
+    def move_occurrence(self, task_id: str, source: date, target: date, index: int) -> bool:
+        task = self.dated_tasks.get(task_id)
+        if not task or task.is_deleted or not task.recurrence.move_occurrence(source, target):
+            return False
+        task.updated_at = datetime.now()
+        self.save()
+        remaining = [key for key in self.calendar.order_for(source) if key != task_id]
+        destination = self.calendar.tasks_for_day(target, self.iter_active_dated_tasks())
+        ids = [item.id for item in destination if item.id != task_id]
+        ids.insert(max(0, index), task_id)
+        self.calendar.set_order(source, remaining)
+        self.calendar.set_order(target, ids)
+        self.save_calendar()
+        return True
 
     def add_dated_task(self, task: DatedTask) -> None:
         self.dated_tasks[task.id] = task

@@ -1,16 +1,25 @@
+import gc
 import os
-from datetime import date
+from datetime import date, time
+from threading import Event
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtCore import QPoint, QPointF, Qt
-from PyQt6.QtGui import QContextMenuEvent, QWheelEvent
+from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt, QTime, pyqtSignal
+from PyQt6.QtGui import QColor, QContextMenuEvent, QGuiApplication, QHelpEvent, QMouseEvent, QPalette, QWheelEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLabel, QMessageBox, QPushButton, QScrollArea, QToolTip, QVBoxLayout, QWidget
 
-from deskcal.ui.config_panel.config_window import WidgetsTab
-from deskcal.core.storage import CALENDAR_INTERACTION_CLICK, CALENDAR_INTERACTION_SCROLL, TaskStore
+from deskcal.ui.config_panel.config_window import ConfigWindow, SyncTab, UISettingsTab, WidgetsTab
+from deskcal.core.storage import (
+    CALENDAR_INTERACTION_CLICK, CALENDAR_INTERACTION_SCROLL, TaskStore,
+    list_desktop_layouts,
+    save_component_panel_geometry,
+)
+from deskcal.core.models import DatedTask, Priority, RecurrenceRule, RecurrenceType
+from deskcal.core.schedule_models import CourseEntry, CourseResource, Term
+from deskcal.core.schedule_storage import ScheduleStore
 from deskcal.ui.desktop_overlay.calendar_grid import (
     CalendarGrid,
     ClickCalendarView,
@@ -19,15 +28,54 @@ from deskcal.ui.desktop_overlay.calendar_grid import (
     ScrollMonthSection,
     shifted_month,
 )
+from deskcal.ui.desktop_overlay.desktop_panel import DesktopPanel
 from deskcal.ui.desktop_overlay.overlay_window import OverlayWindow
 from deskcal.ui.desktop_overlay.task_chip import TaskChipWidget
-from deskcal.ui.desktop_overlay.widgets.registry import WidgetConfigStore
+from deskcal.ui.desktop_overlay.task_details import TaskDetailsPopup
+from deskcal.ui.desktop_overlay.widgets.registry import MAIN_PANEL_ID, WidgetConfigStore
+from deskcal.ui.desktop_overlay.widgets.schedule_widget import ScheduleWidget
+from deskcal.ui.desktop_overlay.widgets import schedule_widget as schedule_widgets
+from deskcal.ui.desktop_overlay.widgets import weather_widget
+from deskcal.ui.dialogs.task_dialog import TaskDialog
+from deskcal.ui.schedule.course_resource import CourseResourcePopup
+from deskcal.ui.schedule.schedule_settings import CourseEditDialog
+from deskcal.utils import crypto
+
+
+@pytest.fixture(autouse=True)
+def isolated_appdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("DESKTODO_DATA_DIR", str(tmp_path))
 
 
 @pytest.fixture(scope="module")
-def app():
+def qt_app():
     instance = QApplication.instance() or QApplication([])
-    yield instance
+    instance.setQuitOnLastWindowClosed(False)
+    return instance
+
+
+@pytest.fixture
+def app(qt_app):
+    yield qt_app
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
+
+
+@pytest.fixture
+def calendar_widget(app):
+    widgets = []
+
+    def create(widget_type, *args):
+        widget = widget_type(*args)
+        widgets.append(widget)
+        return widget
+
+    yield create
+    for widget in widgets:
+        widget.close()
+        widget.deleteLater()
+        app.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
 
 
 def test_today_cell_uses_red_border_without_changing_border_width(app):
@@ -36,6 +84,37 @@ def test_today_cell_uses_red_border_without_changing_border_width(app):
 
     assert "QFrame#dayCell { border: 2px solid #e53935; }" in today_cell.styleSheet()
     assert "QFrame#dayCell { border: 2px solid rgba(255, 255, 255, 160); }" in regular_cell.styleSheet()
+
+
+def test_calendar_task_area_keeps_panel_transparency(app, tmp_path, monkeypatch):
+    day = date(2026, 12, 4)
+    task = DatedTask.create("示例日程", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day))
+    panel = DesktopPanel()
+    panel.set_background_opacity(136)
+    cell = DayCellWidget(day, True, False, 100, lambda *_: None, lambda *_: None)
+    cell.set_tasks([task], lambda *_: None, TaskStore(tmp_path / "tasks.json"))
+    QVBoxLayout(panel).addWidget(cell)
+    panel.resize(290, 165)
+    content = cell.findChild(QScrollArea).widget()
+    palette = content.palette()
+    palette.setColor(QPalette.ColorRole.Window, QColor("#303030"))
+    content.setPalette(palette)
+
+    panel.show()
+    try:
+        app.processEvents()
+        center = content.mapTo(panel, content.rect().center())
+        pixmap = panel.grab()
+        ratio = pixmap.devicePixelRatio()
+        image = pixmap.toImage()
+        blank_row = round(center.y() * ratio)
+        backing = image.pixelColor(round(4 * ratio), blank_row)
+        assert backing.alpha() == 136
+        assert image.pixelColor(round(center.x() * ratio), blank_row) == backing
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.sendPostedEvents(panel, QEvent.Type.DeferredDelete)
 
 
 def test_registered_widget_shortcut_opens_its_settings(app):
@@ -95,6 +174,249 @@ def test_task_chip_keeps_its_existing_right_click_edit(app):
     assert opened == []
 
 
+def test_task_priority_marker_leaves_space_for_checkbox(app):
+    chip = TaskChipWidget(name="示例任务", color="#e53935", completed=False)
+    chip.show()
+    try:
+        app.processEvents()
+        assert chip._checkbox.geometry().right() < chip._color_dot.geometry().left()
+    finally:
+        chip.close()
+
+
+@pytest.mark.parametrize("editing", [False, True])
+def test_once_task_dialog_fits_on_first_open_and_after_changing_recurrence(app, tmp_path, editing):
+    selected_date = date(2026, 11, 30)
+    task = DatedTask.create("示例任务", Priority.RED, RecurrenceRule(type=RecurrenceType.ONCE, date=selected_date))
+    dialog = TaskDialog(
+        TaskStore(file_path=tmp_path / "tasks.json"),
+        default_date=selected_date,
+        existing_task=task if editing else None,
+    )
+    dialog.show()
+    try:
+        app.processEvents()
+        original_height = dialog.height()
+        assert original_height >= dialog.sizeHint().height()
+        assert dialog._recurrence_combo.height() >= dialog._recurrence_combo.sizeHint().height()
+        assert dialog._once_date_edit.height() >= dialog._once_date_edit.sizeHint().height()
+        assert dialog.maximumHeight() > original_height
+
+        assert [dialog._recurrence_combo.itemData(i) for i in range(dialog._recurrence_combo.count())] == [
+            RecurrenceType.ONCE, RecurrenceType.SPECIFIC_DATES,
+        ]
+        assert [dialog._category_combo.itemText(i) for i in range(dialog._category_combo.count())] == [
+            "Exams", "School", "Trip", "General",
+        ]
+        dialog._all_day_check.setChecked(False)
+        app.processEvents()
+        assert dialog.height() > original_height
+        dialog._all_day_check.setChecked(True)
+        app.processEvents()
+        assert dialog.height() == original_height
+        assert dialog._once_date_edit.date() == selected_date
+    finally:
+        dialog.close()
+
+
+def test_calendar_task_saves_details_and_reopens_for_the_clicked_date(app, tmp_path, monkeypatch):
+    day = date(2026, 12, 11)
+    second_day = date(2027, 1, 2)
+    store = TaskStore(file_path=tmp_path / "tasks.json")
+    dialog = TaskDialog(store, default_date=day)
+    dialog._name_edit.setText("考试 <期末>")
+    dialog._recurrence_combo.setCurrentIndex(dialog._recurrence_combo.findData(RecurrenceType.SPECIFIC_DATES))
+    dialog._specific_dates = [day, second_day]
+    dialog._all_day_check.setChecked(False)
+    dialog._start_time_edit.setTime(QTime(8, 30))
+    dialog._has_end_time_check.setChecked(True)
+    dialog._end_time_edit.setTime(QTime(8, 0))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1]))
+    dialog._on_save()
+    assert warnings == ["时间错误"]
+    assert not store.dated_tasks
+
+    dialog._end_time_edit.setTime(QTime(11, 0))
+    dialog._location_edit.setText(" A & B 楼 ")
+    dialog._notes_edit.setPlainText("带证件\n提前到")
+    dialog._on_save()
+    store.load()
+    task, = store.dated_tasks.values()
+    assert task.recurrence.dates == [day, second_day]
+    assert (task.start_time, task.end_time) == (time(8, 30), time(11))
+    assert task.location == "A & B 楼"
+    assert task.notes == "带证件\n提前到"
+
+    cell = DayCellWidget(second_day, True, False, 100, lambda _day: None, lambda _day: None)
+    opened = []
+    cell.set_tasks([task], lambda selected, clicked_day: opened.append((selected, clicked_day)), store)
+    cell.resize(180, 120)
+    cell.show()
+    try:
+        app.processEvents()
+        chip = cell.findChild(TaskChipWidget)
+        QTest.mouseClick(chip._name_label, Qt.MouseButton.LeftButton)
+        assert opened == []
+        popup = chip.findChild(TaskDetailsPopup)
+        assert popup is not None and popup.isVisible()
+        labels = [label.text() for label in popup.findChildren(QLabel)]
+        for detail in ("考试 <期末>", "2027年1月2日  ·  08:30 – 11:00", "A & B 楼", "带证件\n提前到"):
+            assert detail in labels
+        QTest.mouseClick(cell, Qt.MouseButton.LeftButton, pos=QPoint(4, 4))
+        assert not popup.isVisible()
+
+        QTest.mouseClick(chip._name_label, Qt.MouseButton.LeftButton)
+        QTest.mouseDClick(chip._name_label, Qt.MouseButton.LeftButton)
+        assert opened == [(task, second_day)]
+        assert not any(card.isVisible() for card in chip.findChildren(TaskDetailsPopup))
+        QTest.mouseClick(chip.drag_handle, Qt.MouseButton.LeftButton)
+        assert opened == [(task, second_day)]
+        assert store.calendar.order_for(second_day) == []
+    finally:
+        cell.close()
+
+    edit = TaskDialog(store, default_date=second_day, existing_task=task)
+    assert edit._start_time_edit.time() == QTime(8, 30)
+    assert edit._end_time_edit.time() == QTime(11, 0)
+    assert edit._notes_edit.toPlainText() == task.notes
+    edit._all_day_check.setChecked(True)
+    edit._on_save()
+    store.load()
+    assert store.dated_tasks[task.id].start_time is None
+    assert store.dated_tasks[task.id].end_time is None
+
+
+def test_date_add_uses_the_clicked_day(app):
+    day = date(2026, 12, 31)
+    opened = []
+    cell = DayCellWidget(day, False, False, 100, opened.append, lambda *_: None)
+    button = next(b for b in cell.findChildren(QPushButton) if b.text() == "+")
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert opened == [day]
+
+
+def test_calendar_address_uses_full_card_width(app, tmp_path):
+    day = date(2026, 12, 15)
+    address = "2079 Natural History Building; 100 Noyes Laboratory"
+    store = TaskStore(tmp_path / "tasks.json")
+    task = DatedTask.create("期末考试", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day), location=address)
+    cell = DayCellWidget(day, True, False, 100, lambda *_: None, lambda *_: None)
+    cell.set_tasks([task], lambda *_: None, store)
+    cell.resize(180, 100)
+    cell.show()
+    try:
+        chip = cell.findChild(TaskChipWidget)
+        QTest.mouseClick(chip._name_label, Qt.MouseButton.LeftButton)
+        popup = chip.findChild(TaskDetailsPopup)
+        label = next(label for label in popup.findChildren(QLabel) if label.text() == address)
+        assert label.width() >= popup.width() - 55
+        assert label.height() <= label.fontMetrics().lineSpacing() * 3
+        popup.close()
+    finally:
+        cell.close()
+
+
+def test_calendar_handle_reorders_only_one_date_without_rewriting_tasks(app, tmp_path):
+    day = date(2026, 12, 15)
+    next_day = date(2026, 12, 16)
+    rule = RecurrenceRule(RecurrenceType.SPECIFIC_DATES, dates=[day, next_day])
+    store = TaskStore(tmp_path / "tasks.json")
+    first = DatedTask.create("第一项", Priority.RED, rule)
+    second = DatedTask.create("第二项", Priority.GREEN, rule)
+    for task in (first, second):
+        store.add_dated_task(task)
+    store.save()
+    original = store.file_path.read_bytes()
+
+    cell = DayCellWidget(day, True, False, 100, lambda *_: None, lambda *_: None)
+    cell.set_tasks([first, second], lambda *_: None, store)
+    cell.resize(220, 135)
+    cell.show()
+    try:
+        app.processEvents()
+        chip, next_chip = cell.findChildren(TaskChipWidget)
+        handle = chip.drag_handle
+        start = handle.rect().center()
+        target = next_chip.drag_handle.mapToGlobal(next_chip.drag_handle.rect().center())
+        QTest.mouseClick(chip._name_label, Qt.MouseButton.LeftButton)
+        popup = chip.findChild(TaskDetailsPopup)
+        assert popup.isVisible()
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=start)
+        assert not popup.isVisible()
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(handle.mapFromGlobal(target)), QPointF(target),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(handle, move)
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.mapFromGlobal(target))
+        QTest.qWait(160)
+        assert next_chip.y() < chip.y()
+        assert store.calendar.order_for(day) == [second.id, first.id]
+        assert store.file_path.read_bytes() == original
+        store.load()
+        assert store.calendar.tasks_for_day(day, [first, second]) == [second, first]
+        assert store.calendar.tasks_for_day(next_day, [first, second]) == [first, second]
+    finally:
+        cell.close()
+
+
+def test_changing_legacy_category_writes_only_calendar_metadata(app, tmp_path):
+    day = date(2026, 12, 15)
+    store = TaskStore(tmp_path / "tasks.json")
+    task = DatedTask.create("已有日程", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day), location="原地点")
+    store.add_dated_task(task)
+    store.save()
+    original = store.file_path.read_bytes()
+    store.calendar.set_category("blue", "Research", True)
+
+    dialog = TaskDialog(store, existing_task=task, default_date=day)
+    assert dialog._category_combo.currentText() == "Exams"
+    dialog._category_combo.setCurrentIndex(dialog._category_combo.findData("blue"))
+    dialog._on_save()
+    store.load()
+    assert store.file_path.read_bytes() == original
+    assert store.calendar.category_for(task).name == "Research"
+    store.calendar.set_category("blue", "Lab", False)
+    edit = TaskDialog(store, existing_task=task, default_date=day)
+    assert edit._category_combo.currentText() == "Lab（已停用）"
+    assert store.calendar.category_for(task).color == "#599bf7"
+    assert TaskDialog(store, default_date=day)._category_combo.findData("blue") == -1
+
+
+def test_legacy_task_keeps_its_dates_on_detail_edit_and_can_switch_to_clicked_day(app, tmp_path):
+    day = date(2026, 12, 7)
+    store = TaskStore(file_path=tmp_path / "tasks.json")
+    rule = RecurrenceRule(type=RecurrenceType.WEEKLY, weekdays=[1])
+    task = DatedTask.create("每周任务", Priority.GREEN, rule)
+    store.add_dated_task(task)
+    edit = TaskDialog(store, default_date=day, existing_task=task)
+    assert edit._recurrence_combo.currentIndex() == -1
+    edit._location_edit.setText("会议室")
+    edit._on_save()
+    store.load()
+    task = store.dated_tasks[task.id]
+    assert task.location == "会议室"
+    assert task.recurrence.occurs_on(date(2026, 12, 14))
+
+    edit = TaskDialog(store, default_date=day, existing_task=task)
+    edit._recurrence_combo.setCurrentIndex(edit._recurrence_combo.findData(RecurrenceType.ONCE))
+    edit._on_save()
+    assert task.recurrence == RecurrenceRule(type=RecurrenceType.ONCE, date=day)
+
+
+def test_calendar_day_plus_opens_creation_for_its_date(app):
+    day = date(2026, 12, 11)
+    created = []
+    cell = DayCellWidget(day, True, False, 100, created.append, lambda _day: None)
+    cell.show()
+    try:
+        QTest.mouseClick(cell.findChild(QPushButton), Qt.MouseButton.LeftButton)
+        assert created == [day]
+    finally:
+        cell.close()
+
+
 def test_widget_settings_focuses_target_and_opens_configurable_dialog(app, tmp_path):
     store = WidgetConfigStore(file_path=tmp_path / "widgets.json")
     store.load()
@@ -121,15 +443,314 @@ def test_widget_without_extra_options_is_still_focused(app, tmp_path):
     assert opened == []
 
 
-def test_calendar_mode_setting_is_separate_and_notifies_immediately(app, tmp_path):
-    store = WidgetConfigStore(file_path=tmp_path / "widgets.json")
+def test_disabling_all_widgets_expands_calendar_and_keeps_widget_settings(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    widget_store = WidgetConfigStore()
+    widget_store.load()
+    order = [item.type_id for item in widget_store.items]
+    countdown_index = order.index("countdown")
+    countdown_config = {"items": [{"title": "示例", "deadline": "2027-01-01"}]}
+    widget_store.update_config(countdown_index, countdown_config)
+    widget_store.update_config(order.index("weather"), {"location": "test"})
+    widget_store.save()
+
+    weather_started = Event()
+    release_weather = Event()
+
+    def fetch_forecast(_location):
+        weather_started.set()
+        release_weather.wait(timeout=5)
+        return None
+
+    monkeypatch.setattr(weather_widget, "get_current_weather", lambda _location: None)
+    monkeypatch.setattr(weather_widget, "get_city_name", lambda _location: None)
+    monkeypatch.setattr(weather_widget, "get_forecast", fetch_forecast)
+
+    window = OverlayWindow(TaskStore())
+    window.show()
+    window.open_config_panel()
+    tab = window._config_window.findChild(WidgetsTab)
+    app.processEvents()
+    initial_width = window._calendar.width()
+    window.set_locked(False)
+
+    try:
+        assert weather_started.wait(timeout=1)
+        QTest.mouseClick(tab._disable_all_button, Qt.MouseButton.LeftButton)
+        app.processEvents()
+
+        assert not window.has_widget_panel()
+        assert window._calendar.geometry() == window.rect().marginsRemoved(window.layout().contentsMargins())
+        assert window._calendar.width() > initial_width
+        assert window._adjust_overlay._divider_at(QPoint(window.main_divider_x(), 20)) is None
+        assert not tab._disable_all_button.isEnabled()
+        reloaded = WidgetConfigStore()
+        reloaded.load()
+        assert not reloaded.enabled_items()
+        assert [item.type_id for item in reloaded.items] == order
+        assert reloaded.items[countdown_index].config == countdown_config
+
+        clock_row = tab._list.itemWidget(tab._list.item(order.index("clock")))
+        clock_toggle = next(button for button in clock_row.findChildren(QPushButton) if button.isCheckable())
+        QTest.mouseClick(clock_toggle, Qt.MouseButton.LeftButton)
+        app.processEvents()
+
+        assert window.has_widget_panel()
+        assert window._calendar.width() == initial_width
+        assert tab._disable_all_button.isEnabled()
+    finally:
+        release_weather.set()
+        QTest.qWait(30)
+        window._config_window.close()
+        window.close()
+
+
+def test_component_panels_move_widgets_and_restore_independent_layout(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    names = iter(("左下课表", "倒计时与进度"))
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: (next(names), True))
+    opened = []
+    monkeypatch.setattr(schedule_widgets, "open_course_resource", lambda target: (opened.append(target) or True, ""))
+    schedule = ScheduleStore()
+    term = Term.create("示例学期", date(2026, 9, 1), date(2026, 12, 18))
+    course = CourseEntry.create(
+        code="TEST101", weekdays=[1], start_time=time(10), end_time=time(11),
+        color="#F2E6A7", course_resource="https://example.edu/syllabus",
+    )
+    term.add_course(course)
+    schedule.add_term(term)
+    schedule.save()
+    store = WidgetConfigStore()
     store.load()
+    for index in range(len(store.items)):
+        store.set_enabled(index, False)
+    store.save()
+
+    window = OverlayWindow(TaskStore())
+    window.show()
+    window.open_config_panel()
+    tab = window._config_window.findChild(WidgetsTab)
+    app.processEvents()
+    original = window.geometry()
+    try:
+        new_panel = next(button for button in tab.findChildren(QPushButton) if button.text() == "新建面板…")
+        QTest.mouseClick(new_panel, Qt.MouseButton.LeftButton)
+        panel_id = tab._panel_picker.currentData()
+        accessory = window._component_panels[panel_id]
+        menu = tab._add_component_button.menu()
+        next(action for action in menu.actions() if action.text().startswith("课表")).trigger()
+        app.processEvents()
+        schedule_widget = accessory.findChild(ScheduleWidget)
+        assert schedule_widget is not None
+        schedule_widget._grid.courseClicked.emit(course.id, QRect())
+        assert opened == [course.course_resource]
+        assert not window.has_widget_panel()
+        assert window.geometry() == original
+        assert not accessory.findChildren(CalendarGrid)
+
+        window.set_locked(False)
+        assert not accessory.is_locked()
+        accessory.move(30, 90)
+        saved = accessory.geometry()
+        window.set_locked(True)
+        assert accessory.is_locked()
+        window.hide()
+        assert not accessory.isVisible()
+        window.show()
+        assert accessory.isVisible()
+
+        schedule_widget.config_changed.emit({"time_format": "24h"})
+        tab._panel_picker.setCurrentIndex(tab._panel_picker.findData(MAIN_PANEL_ID))
+        assert not tab._disable_all_button.isEnabled()
+        window.persist_all_geometry()
+        reloaded = WidgetConfigStore()
+        reloaded.load()
+        assert reloaded.component_panels == {panel_id: "左下课表"}
+        assert [item.type_id for item in reloaded.enabled_items(panel_id)] == ["schedule"]
+        assert reloaded.enabled_items(panel_id)[0].config["time_format"] == "24h"
+
+        restored_window = OverlayWindow(TaskStore())
+        try:
+            assert restored_window.geometry() == original
+            assert restored_window._component_panels[panel_id].geometry() == saved
+        finally:
+            restored_window.close()
+
+        tab._panel_picker.setCurrentIndex(tab._panel_picker.findData(panel_id))
+        QTest.mouseClick(new_panel, Qt.MouseButton.LeftButton)
+        second_panel_id = tab._panel_picker.currentData()
+        for name in ("倒计时", "进度条"):
+            menu = tab._add_component_button.menu()
+            next(action for action in menu.actions() if action.text().startswith(name)).trigger()
+        assert len(window._widget_store.enabled_items(second_panel_id)) == 2
+        tab._disable_all_button.click()
+        app.processEvents()
+        assert not window._widget_store.enabled_items(second_panel_id)
+        assert len(window._widget_store.enabled_items(panel_id)) == 1
+        assert not window.has_widget_panel()
+    finally:
+        window._config_window.close()
+        window.close()
+
+
+def test_desktop_panel_adjusts_only_when_unlocked_and_stays_on_primary_display(app):
+    class Panel(DesktopPanel):
+        def persist_geometry(self):
+            pass
+
+    primary = QGuiApplication.primaryScreen().availableGeometry()
+    panel = Panel()
+    QVBoxLayout(panel).addWidget(QLabel("Desktop panel"))
+    panel.setMinimumSize(200, 150)
+    panel.setGeometry(primary.x() + 100, primary.y() + 100, 300, 220)
+    panel.show()
+    try:
+        handle = panel._adjust_overlay
+        original = panel.geometry()
+
+        def drag(start: QPoint, delta: QPoint, *, lock_during_drag: bool = False) -> None:
+            global_start = handle.mapToGlobal(start)
+            for kind, local, point, buttons in (
+                (QEvent.Type.MouseButtonPress, start, global_start, Qt.MouseButton.LeftButton),
+                (QEvent.Type.MouseMove, start + delta, global_start + delta, Qt.MouseButton.LeftButton),
+                (QEvent.Type.MouseButtonRelease, start + delta, global_start + delta, Qt.MouseButton.NoButton),
+            ):
+                button = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton
+                event = QMouseEvent(kind, QPointF(local), QPointF(point), button, buttons, Qt.KeyboardModifier.NoModifier)
+                QApplication.sendEvent(handle, event)
+                if kind == QEvent.Type.MouseButtonPress and lock_during_drag:
+                    panel.set_locked(True)
+
+        drag(QPoint(100, 80), QPoint(-5000, -5000))
+        drag(QPoint(panel.width() - 1, 50), QPoint(5000, 0))
+        assert panel.geometry() == original
+
+        panel.set_locked(False)
+        drag(QPoint(100, 80), QPoint(-5000, -5000))
+        assert panel.geometry().topLeft() == primary.topLeft()
+        assert panel.size() == original.size()
+        drag(QPoint(panel.width() - 1, panel.height() - 1), QPoint(5000, 5000))
+        assert panel.geometry() == primary
+
+        drag(QPoint(1, 50), QPoint(100, 0), lock_during_drag=True)
+        assert panel.is_locked()
+        assert panel.geometry() == primary
+    finally:
+        panel.close()
+        panel.deleteLater()
+        app.sendPostedEvents(panel, QEvent.Type.DeferredDelete)
+
+
+def test_desktop_course_tooltip_and_named_resource_popup(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    example = CourseEntry.create(
+        code="ECE 330 D", title="Circuits", instructor="Prof. Smith", location="Room 1",
+        weekdays=[2, 4], start_time=time(11), end_time=time(12, 20), color="#F2E6A7",
+        notes="A < B", course_resource="https://example.edu/syllabus",
+    )
+    editor = CourseEditDialog(example)
+    first = editor._resource_table.item(0, 0)
+    first.setText("Syllabus")
+    editor._add_resource_row(CourseResource("作业网站", "https://example.edu/homework"))
+    editor._add_resource_row()
+    file_path = tmp_path / "slides.pdf"
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(file_path), ""))
+    for column in (2, 3):
+        button = editor._resource_table.cellWidget(2, column)
+        assert not button.icon().isNull()
+        assert editor._resource_table.columnWidth(column) > button.iconSize().width()
+    editor._resource_table.cellWidget(2, 2).click()
+    assert editor._resource_table.item(2, 1).text() == str(file_path)
+    editor._resource_table.cellWidget(2, 3).click()
+    course = CourseEntry.create(**editor.values())
+    assert (course.code, course.section) == ("ECE330", "D")
+    assert [link.name for link in course.resource_links()] == ["Syllabus", "作业网站"]
+
+    store = ScheduleStore()
+    term = Term.create("示例学期", date(2026, 9, 1), date(2026, 12, 18))
+    term.add_course(course)
+    store.add_term(term)
+    store.save()
+    widgets = WidgetConfigStore()
+    widgets.load()
+    panel_id = widgets.create_panel("课表")
+    schedule = next(item for item in widgets.items if item.type_id == "schedule")
+    schedule.panel_id = panel_id
+    schedule.config["time_format"] = "24h"
+    widgets.save()
+    window = OverlayWindow(TaskStore())
+    window.show()
+    widget = window._component_panels[panel_id].findChild(ScheduleWidget)
+    calls = []
+    tips = []
+    monkeypatch.setattr(schedule_widgets, "open_course_resource", lambda target: (calls.append(target) or True, ""))
+    monkeypatch.setattr(QToolTip, "showText", lambda _point, text, *_args: tips.append(text))
+    try:
+        QTest.qWait(30)
+        grid = widget._grid
+        point = grid._course_hits[0][0].center().toPoint()
+        QApplication.sendEvent(grid, QHelpEvent(QEvent.Type.ToolTip, point, grid.mapToGlobal(point)))
+        for fragment in ("ECE330", "Circuits", "Section</b> D", "周二、周四", "11:00–12:20", "Room 1", "Prof. Smith", "A &lt; B"):
+            assert fragment in tips[0]
+        QTest.mouseClick(grid, Qt.MouseButton.LeftButton, pos=point)
+        app.processEvents()
+        popup = widget.findChild(CourseResourcePopup)
+        assert popup is not None and popup.isVisible()
+        assert not calls
+        buttons = popup.findChildren(QPushButton)
+        assert [button.text() for button in buttons] == ["Syllabus", "作业网站"]
+        QTest.mouseClick(buttons[1], Qt.MouseButton.LeftButton)
+        assert calls == ["https://example.edu/homework"]
+    finally:
+        window.close()
+        editor.close()
+
+
+def test_display_settings_saves_and_lists_all_panels_by_display_group(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    widgets = WidgetConfigStore()
+    widgets.load()
+    schedule_id = widgets.create_panel("课表")
+    progress_id = widgets.create_panel("进度")
+    widgets.save()
+    history = "1920x1080@0,0:1.00"
+    save_component_panel_geometry(schedule_id, history, [10, 20, 330, 430])
+
+    window = OverlayWindow(TaskStore())
+    window.show()
+    window.open_config_panel()
+    settings = window._config_window
+    settings._nav_list.setCurrentRow(4)
+    app.processEvents()
+    page = settings._monitor_tab
+    try:
+        window._component_panels[schedule_id].setGeometry(12, 80, 340, 430)
+        window._component_panels[progress_id].setGeometry(30, 90, 350, 250)
+        QTest.mouseClick(page._save_layout_btn, Qt.MouseButton.LeftButton)
+        app.processEvents()
+
+        main, components = list_desktop_layouts()
+        current = window._monitor_signature
+        assert current in main
+        assert components[schedule_id] == {history: [10, 20, 330, 430], current: [12, 80, 340, 430]}
+        assert components[progress_id] == {current: [30, 90, 350, 250]}
+        current_card = page._groups.itemAt(0).widget()
+        labels = {label.text() for label in current_card.findChildren(QLabel)}
+        assert {"当前显示器组合", "主面板 · 日历", "课表", "进度", "(12, 80)", "350 × 250"} <= labels
+        previous_card = page._groups.itemAt(1).widget()
+        previous_labels = {label.text() for label in previous_card.findChildren(QLabel)}
+        assert {history, "课表", "330 × 430"} <= previous_labels
+    finally:
+        settings.close()
+        window.close()
+
+
+def test_calendar_mode_setting_is_separate_and_notifies_immediately(app):
     changed = []
-    tab = WidgetsTab(
-        store,
-        lambda: None,
-        CALENDAR_INTERACTION_SCROLL,
-        changed.append,
+    tab = UISettingsTab(
+        230, lambda _alpha: None, 100, "", lambda _scale: None,
+        current_calendar_interaction_mode=CALENDAR_INTERACTION_SCROLL,
+        on_calendar_interaction_mode_changed=changed.append,
     )
 
     assert tab._scroll_mode_button.isChecked()
@@ -141,17 +762,13 @@ def test_calendar_mode_setting_is_separate_and_notifies_immediately(app, tmp_pat
     assert tab._click_mode_button.isChecked()
 
 
-def test_calendar_scroll_sensitivity_setting_notifies_immediately(app, tmp_path):
-    store = WidgetConfigStore(file_path=tmp_path / "widgets.json")
-    store.load()
+def test_calendar_scroll_sensitivity_setting_notifies_immediately(app):
     changed = []
-    tab = WidgetsTab(
-        store,
-        lambda: None,
-        CALENDAR_INTERACTION_SCROLL,
-        lambda _mode: None,
-        70,
-        changed.append,
+    tab = UISettingsTab(
+        230, lambda _alpha: None, 100, "", lambda _scale: None,
+        current_calendar_interaction_mode=CALENDAR_INTERACTION_SCROLL,
+        current_calendar_scroll_sensitivity=70,
+        on_calendar_scroll_sensitivity_changed=changed.append,
     )
 
     tab._scroll_sensitivity_slider.setValue(45)
@@ -160,24 +777,62 @@ def test_calendar_scroll_sensitivity_setting_notifies_immediately(app, tmp_path)
     assert tab._scroll_sensitivity_value.text() == "45%"
 
 
-def test_scroll_month_section_contains_only_its_own_dates(app, tmp_path):
-    section = ScrollMonthSection(
+def test_settings_navigation_keeps_sync_actions_available_at_minimum_size(app, tmp_path, monkeypatch):
+    class FakeSync(QObject):
+        state_changed = pyqtSignal(str)
+
+        def sync_now(self):
+            self.state_changed.emit("上次同步成功")
+
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: "sample")
+    monkeypatch.setattr(crypto, "load_gist_id", lambda: "old-id")
+    saved = {}
+    monkeypatch.setattr(crypto, "save_gist_id", lambda gist_id: saved.update(gist_id=gist_id))
+    widget_store = WidgetConfigStore()
+    widget_store.load()
+    sync = FakeSync()
+    window = ConfigWindow(widget_store, lambda: None, sync_manager=sync)
+    window.resize(window.minimumSize())
+    window.show()
+
+    try:
+        window._nav_list.setCurrentRow(1)
+        app.processEvents()
+        assert window._ui_settings_tab._click_mode_button.isVisible()
+        window._nav_list.setCurrentRow(2)
+        app.processEvents()
+        page = window.findChild(SyncTab)
+        assert page.isVisible()
+        assert page._status_label.wordWrap()
+        assert page._token_edit.echoMode() == page._token_edit.EchoMode.Password
+        buttons = {button.text(): button for button in page.findChildren(QPushButton)}
+        page._gist_id_edit.setText("existing-gist")
+        QTest.mouseClick(buttons["保存 Gist ID"], Qt.MouseButton.LeftButton)
+        QTest.mouseClick(buttons["立即同步"], Qt.MouseButton.LeftButton)
+        assert saved == {"gist_id": "existing-gist"}
+        assert page._status_label.text() == "上次同步成功"
+    finally:
+        window.close()
+
+
+def test_scroll_month_section_contains_only_its_own_dates(calendar_widget, tmp_path):
+    section = calendar_widget(
+        ScrollMonthSection,
         2026,
         10,
         TaskStore(file_path=tmp_path / "tasks.json"),
         100,
         100,
         lambda _day: None,
-        lambda _task: None,
-        lambda: None,
+        lambda _task, _day: None,
         lambda _event: None,
     )
 
     assert [cell._day for cell in section._day_cells] == [date(2026, 10, day) for day in range(1, 32)]
 
 
-def test_calendar_grid_switches_without_replacing_click_mode(app, tmp_path):
-    calendar = CalendarGrid(TaskStore(file_path=tmp_path / "tasks.json"))
+def test_calendar_grid_switches_without_replacing_click_mode(calendar_widget, tmp_path):
+    calendar = calendar_widget(CalendarGrid, TaskStore(file_path=tmp_path / "tasks.json"))
     click_view = calendar._click_view
 
     calendar.set_interaction_mode(CALENDAR_INTERACTION_SCROLL)
@@ -193,10 +848,10 @@ def test_scroll_month_offsets_cross_year_boundaries():
     assert shifted_month(2026, 12, 1) == (2027, 1)
 
 
-def test_scroll_calendar_row_height_matches_click_calendar(app, tmp_path):
+def test_scroll_calendar_row_height_fits_platform_layout(app, calendar_widget, tmp_path):
     store = TaskStore(file_path=tmp_path / "tasks.json")
-    click_view = ClickCalendarView(store)
-    scroll_view = ScrollCalendarView(store)
+    click_view = calendar_widget(ClickCalendarView, store)
+    scroll_view = calendar_widget(ScrollCalendarView, store)
     for view in (click_view, scroll_view):
         view.resize(1000, 900)
         view.show()
@@ -205,13 +860,12 @@ def test_scroll_calendar_row_height_matches_click_calendar(app, tmp_path):
     scroll_view._apply_row_height_from_viewport()
 
     click_row_height = click_view._day_cells[0].height()
-
     assert abs(scroll_view._row_height - click_row_height) <= 1
     assert all(cell.height() == scroll_view._row_height for cell in scroll_view._sections[0]._day_cells)
 
 
-def test_scroll_calendar_keeps_constant_spacing_when_prepending(app, tmp_path):
-    scroll_view = ScrollCalendarView(TaskStore(file_path=tmp_path / "tasks.json"))
+def test_scroll_calendar_keeps_constant_spacing_when_prepending(app, calendar_widget, tmp_path):
+    scroll_view = calendar_widget(ScrollCalendarView, TaskStore(file_path=tmp_path / "tasks.json"))
     scroll_view.resize(1000, 900)
     scroll_view.show()
     for _ in range(10):
@@ -233,8 +887,8 @@ def test_scroll_calendar_keeps_constant_spacing_when_prepending(app, tmp_path):
     assert scroll_view._scroll_area.verticalScrollBar().value() == old_first.y()
 
 
-def test_scroll_month_height_does_not_clip_last_row_border(app, tmp_path):
-    scroll_view = ScrollCalendarView(TaskStore(file_path=tmp_path / "tasks.json"))
+def test_scroll_month_height_does_not_clip_last_row_border(app, calendar_widget, tmp_path):
+    scroll_view = calendar_widget(ScrollCalendarView, TaskStore(file_path=tmp_path / "tasks.json"))
     scroll_view.resize(1000, 900)
     scroll_view.show()
     for _ in range(10):
@@ -245,7 +899,7 @@ def test_scroll_month_height_does_not_clip_last_row_border(app, tmp_path):
     assert all(section.height() >= section._layout.sizeHint().height() for section in scroll_view._sections)
 
 
-def test_scroll_sensitivity_scales_wheel_distance(app, tmp_path):
+def test_scroll_sensitivity_scales_wheel_distance(app, calendar_widget, tmp_path):
     class WheelEvent:
         def __init__(self):
             self.accepted = False
@@ -259,7 +913,7 @@ def test_scroll_sensitivity_scales_wheel_distance(app, tmp_path):
         def accept(self):
             self.accepted = True
 
-    scroll_view = ScrollCalendarView(TaskStore(file_path=tmp_path / "tasks.json"))
+    scroll_view = calendar_widget(ScrollCalendarView, TaskStore(file_path=tmp_path / "tasks.json"))
     scroll_view.resize(1000, 900)
     scroll_view.show()
     for _ in range(10):
@@ -275,8 +929,8 @@ def test_scroll_sensitivity_scales_wheel_distance(app, tmp_path):
     assert event.accepted
 
 
-def test_wheel_over_inner_task_area_always_scrolls_outer_calendar(app, tmp_path):
-    scroll_view = ScrollCalendarView(TaskStore(file_path=tmp_path / "tasks.json"))
+def test_wheel_over_inner_task_area_always_scrolls_outer_calendar(app, calendar_widget, tmp_path):
+    scroll_view = calendar_widget(ScrollCalendarView, TaskStore(file_path=tmp_path / "tasks.json"))
     scroll_view.resize(1000, 900)
     scroll_view.show()
     for _ in range(10):
@@ -303,8 +957,8 @@ def test_wheel_over_inner_task_area_always_scrolls_outer_calendar(app, tmp_path)
     assert event.isAccepted()
 
 
-def test_scroll_calendar_resizes_in_place_and_keeps_centered_month(app, tmp_path):
-    scroll_view = ScrollCalendarView(TaskStore(file_path=tmp_path / "tasks.json"))
+def test_scroll_calendar_resizes_in_place_and_keeps_centered_month(app, calendar_widget, tmp_path):
+    scroll_view = calendar_widget(ScrollCalendarView, TaskStore(file_path=tmp_path / "tasks.json"))
     scroll_view.resize(1000, 700)
     scroll_view.show()
     for _ in range(10):
@@ -324,7 +978,7 @@ def test_scroll_calendar_resizes_in_place_and_keeps_centered_month(app, tmp_path
     assert resized_cell_ids == original_cell_ids
 
 
-def test_scroll_calendar_returns_to_current_month_after_inactivity(app, tmp_path):
+def test_scroll_calendar_returns_to_current_month_after_inactivity(app, calendar_widget, tmp_path):
     class WheelEvent:
         def pixelDelta(self):
             return QPoint(0, -100)
@@ -335,7 +989,7 @@ def test_scroll_calendar_returns_to_current_month_after_inactivity(app, tmp_path
         def accept(self):
             pass
 
-    scroll_view = ScrollCalendarView(TaskStore(file_path=tmp_path / "tasks.json"))
+    scroll_view = calendar_widget(ScrollCalendarView, TaskStore(file_path=tmp_path / "tasks.json"))
     scroll_view.resize(1000, 900)
     scroll_view.show()
     for _ in range(10):
@@ -352,3 +1006,425 @@ def test_scroll_calendar_returns_to_current_month_after_inactivity(app, tmp_path
 
     today = date.today()
     assert scroll_view._centered_section().key == (today.year, today.month)
+
+
+def _drag_to(handle, target):
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+    move = QMouseEvent(
+        QEvent.Type.MouseMove, QPointF(handle.mapFromGlobal(target)), QPointF(target),
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(handle, move)
+    QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.mapFromGlobal(target))
+
+
+def test_single_row_drag_across_dates(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    view = ClickCalendarView(store)
+    view.resize(1050, 750)
+    view.show()
+    try:
+        day = view._day_cells[8]._day
+        task = DatedTask.create("移到明天", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day),
+                                start_time=time(13, 20), location="A", notes="notes")
+        store.add_dated_task(task)
+        store.save()
+        view.render()
+        app.processEvents()
+        source, target = view._day_cells[8:10]
+        handle = source.findChild(TaskChipWidget).drag_handle
+        assert handle.isEnabled()
+        _drag_to(handle, target.mapToGlobal(target.rect().center()))
+        store.load()
+        moved = store.dated_tasks[task.id]
+        assert moved.recurrence.date == target._day
+        assert (moved.start_time, moved.location, moved.notes) == (time(13, 20), "A", "notes")
+        assert store.calendar.order_for(target._day) == [task.id]
+        assert not source._task_list._rows and target._task_list._rows[0][0] == task.id
+    finally:
+        view.close()
+
+
+@pytest.mark.parametrize("mode", [CALENDAR_INTERACTION_CLICK, CALENDAR_INTERACTION_SCROLL])
+def test_day_rollover_updates_badge_and_month(app, tmp_path, monkeypatch, mode):
+    from deskcal.ui.desktop_overlay import calendar_grid
+
+    class LocalDate(date):
+        current = date(2026, 12, 31)
+
+        @classmethod
+        def today(cls):
+            return cls.current
+
+    monkeypatch.setattr(calendar_grid, "date", LocalDate)
+    grid = CalendarGrid(TaskStore(tmp_path / "tasks.json"), interaction_mode=mode)
+    grid.resize(1000, 760)
+    grid.show()
+    try:
+        app.processEvents()
+        LocalDate.current = date(2027, 1, 1)
+        grid._day_timer.timeout.emit()
+        app.processEvents()
+        cell = grid.tour_target_cell()
+        assert cell._day == LocalDate.current
+        assert any(label.text() == "今天" for label in cell.findChildren(QLabel))
+        assert (grid._click_view._year, grid._click_view._month) == (2027, 1)
+        if grid._scroll_view:
+            assert grid._scroll_view._centered_section().key == (2027, 1)
+        grid._click_view._go_next_month()
+        LocalDate.current = date(2027, 1, 2)
+        grid.check_date()
+        assert grid._click_view._month == 2
+    finally:
+        grid.close()
+
+
+def test_time_sections_and_enter_save(app, tmp_path):
+    store = TaskStore(tmp_path / "tasks.json")
+    dialog = TaskDialog(store)
+    dialog.show()
+    dialog._name_edit.setText("Meeting")
+    dialog._all_day_check.setChecked(False)
+    app.processEvents()
+    edit = dialog._start_time_edit
+    line = edit.lineEdit()
+    for x in (5, 10, 15):
+        edit.setTime(QTime(9, 0))
+        QTest.mouseClick(line, Qt.MouseButton.LeftButton, pos=QPoint(x, line.height() // 2))
+        assert line.selectedText() == "09"
+        QTest.keyClicks(edit, "13")
+        assert edit.time() == QTime(13, 0)
+    QTest.mouseClick(line, Qt.MouseButton.LeftButton, pos=QPoint(28, line.height() // 2))
+    assert line.selectedText() == "00"
+    QTest.keyClicks(edit, "45")
+    QTest.keyClick(edit, Qt.Key.Key_Return)
+    task, = store.dated_tasks.values()
+    assert task.start_time == time(13, 45)
+    dialog = TaskDialog(store, existing_task=task)
+    dialog.show()
+    notes = dialog._notes_edit
+    QTest.keyClicks(notes, "first")
+    QTest.keyClick(notes, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    QTest.keyClicks(notes, "next")
+    QTest.keyClick(notes, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier)
+    store.load()
+    assert store.dated_tasks[task.id].notes == "first\nnext"
+
+
+def test_panel_handle_reorder_move_and_visibility(app, tmp_path, monkeypatch):
+    from deskcal.ui.desktop_overlay.day_tasks import DragHandle
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    store = WidgetConfigStore()
+    store.load()
+    key = store.create_panel("目标")
+    for item in store.items:
+        item.enabled = item.type_id in ("progress", "countdown", "floating_todo")
+        item.panel_id = key if item.enabled else MAIN_PANEL_ID
+    store.save()
+    window = OverlayWindow(TaskStore())
+    window.set_desktop_visible(True)
+    window.open_config_panel()
+    tab = window._config_window._widgets_tab
+    tabs = tab._panel_picker
+    tabs.setCurrentIndex(1)
+    app.processEvents()
+    panel = window._component_panels[key]
+
+    def row(i):
+        return tab._list.itemWidget(tab._list.item(i))
+
+    try:
+        for _ in range(6):
+            before = [item.type_id for item in store.enabled_items(key)]
+            last = row(2)
+            _drag_to(row(0).findChild(DragHandle), last.mapToGlobal(QPoint(30, 47)))
+            app.processEvents()
+            store.load()
+            assert [item.type_id for item in store.enabled_items(key)] == before[1:] + before[:1]
+        tab._visible.click()
+        assert not panel.isVisible() and window.isVisible()
+        window.set_desktop_visible(False)
+        window.set_desktop_visible(True)
+        assert not panel.isVisible()
+        store.load()
+        assert key in store.hidden_panels and len(store.enabled_items(key)) == 3
+        tab._visible.click()
+        assert panel.isVisible()
+        _drag_to(row(0).findChild(DragHandle), tabs.mapToGlobal(tabs.tabRect(0).center()))
+        store.load()
+        assert len(store.enabled_items(key)) == 2
+        assert len(store.enabled_items(MAIN_PANEL_ID)) == 1
+        tab._visible.click()
+        assert panel.isVisible() and not window.isVisible()
+        window.set_desktop_visible(False)
+        assert not panel.isVisible()
+        window.set_desktop_visible(True)
+        assert panel.isVisible() and not window.isVisible()
+        tab._visible.click()
+    finally:
+        window._config_window.close()
+        window.set_desktop_visible(False)
+        window.close()
+
+
+def test_desktop_double_click_publishes_without_settings(app, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QTimer
+    from deskcal.ui.config_panel.item_editor import ProgressSettingsDialog
+    from deskcal.ui.desktop_overlay.widgets.progress_widget import ProgressWidget
+
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    store = WidgetConfigStore()
+    store.load()
+    for item in store.items:
+        item.enabled = item.type_id == "progress"
+        if item.enabled:
+            item.config = {"items": [{"title": "First", "start": "2026-01-01", "end": "2027-01-01"}]}
+    store.save()
+    window = OverlayWindow(TaskStore())
+    window.set_desktop_visible(True)
+    app.processEvents()
+    titles = []
+
+    def change():
+        editor = app.activeModalWidget()
+        if isinstance(editor, ProgressSettingsDialog):
+            titles.append(editor._title.text())
+            editor._title.setText("Updated")
+            QTest.keyClick(editor._title, Qt.Key.Key_Return)
+            editor.close()
+
+    try:
+        progress = window.findChild(ProgressWidget)
+        timer = QTimer(window, interval=40)
+        timer.timeout.connect(change)
+        timer.start()
+        QTest.mouseDClick(progress, Qt.MouseButton.LeftButton, pos=QPoint(14, 14))
+        QTest.qWait(180)
+        timer.stop()
+        assert titles == ["First"]
+        assert window._config_window is None
+        store.load()
+        assert store.enabled_items()[0].config["items"][0]["title"] == "Updated"
+    finally:
+        window.close()
+
+
+def test_statistics_drilldown_and_refresh(app, tmp_path, monkeypatch):
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    tasks = TaskStore(tmp_path / "tasks.json")
+    widgets = WidgetConfigStore(tmp_path / "widgets.json")
+    widgets.load()
+    window = ConfigWindow(widgets, lambda: None, task_store=tasks)
+    window.resize(window.minimumSize())
+    window.show()
+    tab = window.findChild(StatisticsTab)
+    try:
+        window._nav_list.setCurrentRow(window._stack.indexOf(tab.parentWidget().parentWidget()))
+        app.processEvents()
+        assert tab.timer.isActive()
+        assert tab.metrics[0][0].text() == "0"
+        task = DatedTask.create("Meeting", Priority.WHITE, RecurrenceRule(RecurrenceType.ONCE, date.today()))
+        tasks.add_dated_task(task)
+        tab.refresh()
+        assert tab.metrics[0][0].text() == "1"
+        assert tab.metrics[2][0].text() == "10%"
+        tab.capacity.setValue(4)
+        assert tab.metrics[2][0].text() == "20%"
+        tab.group.button(2).click()
+        assert len(tab.days) == 14
+        assert tab.days[0].count == 1
+        tab.advance(1)
+        assert tab.metrics[0][0].text() == "0"
+        assert len(tab.history.days) == 364
+        tab.pick_week(date.today())
+        assert tab.days[tab.chart.index].day == date.today()
+        assert len(tab.days) == 7
+        assert tab.bounds(date(2028, 2, 29))[0].weekday() == 0
+        tab.switch(1)
+        assert tab.bounds(date(2028, 2, 29))[1] == 29
+        assert not tasks.file_path.exists()
+        window._nav_list.setCurrentRow(0)
+        assert not tab.timer.isActive()
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_workload_slider_save_edit_reset_and_stats(app, tmp_path, floating):
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+
+    store = TaskStore(tmp_path / "tasks.json")
+    dialog = TaskDialog(store, floating=floating)
+    dialog.show()
+    app.processEvents()
+    dialog._name_edit.setText("搬家")
+    slider = dialog._workload
+    assert slider.level is None
+    QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width()-14, 31))
+    assert slider.level == 5
+    assert "8h" in dialog._estimate.text()
+    QTest.keyClick(slider, Qt.Key.Key_Return)
+    store.load()
+    task, = list(store.iter_active_floating_tasks() if floating else store.iter_active_dated_tasks())
+    assert task.workload_level == 5
+    stats = StatisticsTab(store)
+    stats.refresh()
+    if floating:
+        assert "8.0 h" in stats.backlog.text()
+        assert stats.metrics[0][0].text() == "0"
+    else:
+        assert stats.metrics[2][0].text() == "150%"
+        assert stats.level_counts[5].text() == "很重  1"
+    edit = TaskDialog(store, existing_task=task)
+    edit.show()
+    assert edit._workload.value() == 5
+    QTest.keyClick(edit._workload, Qt.Key.Key_Home)
+    QTest.keyClick(edit._workload, Qt.Key.Key_Return)
+    store.load()
+    assert store.get_task(task.id).workload_level is None
+    stats.refresh()
+    if floating:
+        assert "1.0 h" in stats.backlog.text()
+    else:
+        assert stats.level_counts[0].text() == "自动  1"
+
+
+def test_delete_rechecks_task_after_confirmation(app, tmp_path, monkeypatch):
+    store = TaskStore(tmp_path / "tasks.json")
+    day = date(2026, 12, 31)
+    next_day = date(2027, 1, 1)
+    task = DatedTask.create("移动日程", Priority.RED, RecurrenceRule(RecurrenceType.ONCE, day))
+    store.add_dated_task(task)
+    dialog = TaskDialog(store, existing_task=task)
+
+    def confirm(*args):
+        store.move_occurrence(task.id, day, next_day, 0)
+        return QMessageBox.StandardButton.Yes
+
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _, title, text: warnings.append(title))
+    dialog._on_delete()
+    store.load()
+    assert warnings == ["记录已更新"]
+    moved, = store.iter_active_dated_tasks()
+    assert moved.recurrence.date == next_day
+    dialog.close()
+
+
+def test_tour_temporarily_shows_hidden_calendar(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(crypto, "load_gist_token", lambda: None)
+    store = WidgetConfigStore()
+    store.load()
+    store.hidden_panels.add(MAIN_PANEL_ID)
+    for item in store.items:
+        item.enabled = False
+    store.save()
+    window = OverlayWindow(TaskStore())
+    try:
+        window.set_desktop_visible(True)
+        assert not window.isVisible()
+        window.start_guided_tour()
+        assert window._guided_tour.isVisible()
+        window._guided_tour._dismiss()
+        assert not window.isVisible()
+        assert MAIN_PANEL_ID in window._widget_store.hidden_panels
+    finally:
+        window.close()
+
+
+def test_statistics_term_scope(app, tmp_path):
+    from deskcal.core.schedule_models import Term
+    from deskcal.core.schedule_storage import ScheduleStore
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+    from datetime import timedelta
+
+    today = date.today()
+    tasks = TaskStore(tmp_path / "tasks.json")
+    schedule = ScheduleStore(tmp_path / "schedule.json")
+    term = Term.create("Current", today, today)
+    old = Term.create("Past", today-timedelta(days=100), today-timedelta(days=1))
+    old.archived = True
+    schedule.add_term(old)
+    schedule.add_term(term)
+    schedule.save()
+    for name in ("Quiz1", "Meeting"):
+        tasks.add_dated_task(DatedTask.create(name, Priority.WHITE, RecurrenceRule(RecurrenceType.ONCE, today)))
+    tab = StatisticsTab(tasks)
+    tab.refresh()
+    card = tab.counts
+    assert card.scope.currentData() == term.id
+    assert sum(n for n, _ in card.ring.parts) == 1
+    card.modes.button(1).click()
+    assert sum(n for n, _ in card.ring.parts) == 2
+    card.scope.setCurrentIndex(card.scope.findData(old.id))
+    assert not card.ring.parts
+    card.scope.setCurrentIndex(card.scope.findData("period"))
+    assert card.days is tab.days
+    tab.advance(1)
+    assert not card.ring.parts
+    schedule.file_path.unlink()
+    tab.refresh()
+    assert card.scope.count() == 2
+    tab.close()
+
+
+def test_statistics_click_category_lists_entire_period(app, tmp_path):
+    from datetime import timedelta
+    from PyQt6.QtWidgets import QDialog, QListWidget, QPushButton
+    from deskcal.ui.config_panel.statistics import StatisticsTab
+
+    tasks = TaskStore(tmp_path / "tasks.json")
+    today = date.today()
+    for i in range(23):
+        rule = RecurrenceRule(RecurrenceType.ONCE, today + timedelta(days=i-21))
+        tasks.add_dated_task(DatedTask.create(f"Quiz{i}", Priority.WHITE, rule))
+    tasks.add_dated_task(DatedTask.create("Mid1", Priority.WHITE, RecurrenceRule(RecurrenceType.ONCE, today)))
+    tab = StatisticsTab(tasks)
+    card = tab.counts
+    from deskcal.core.workload import estimate
+    card.days = estimate(tasks, today-timedelta(days=21), today+timedelta(days=1))
+    card.render_counts()
+    assert card.ring.parts[0][0] == 22
+    for row, name, size in [(0, "Quiz", 23), (1, "Midterm", 1)]:
+        button = card.legend.itemAt(row+1).widget()
+        assert isinstance(button, QPushButton)
+        button.click()
+        app.processEvents()
+        dialog = next(d for d in card.findChildren(QDialog) if d.isVisible())
+        assert dialog.windowTitle() == name
+        listing = dialog.findChild(QListWidget)
+        assert listing.count() == size
+        if row == 0:
+            assert "Quiz0" in listing.item(0).text()
+            assert "未来" in listing.item(22).text()
+        dialog.reject()
+    tab.close()
+
+
+def test_statistics_auto_term_follows_calendar_until_manual_choice(app, tmp_path):
+    from datetime import timedelta
+    from deskcal.core.schedule_models import Term
+    from deskcal.core.schedule_storage import ScheduleStore
+    from deskcal.ui.config_panel.statistics import CountCard
+
+    today = date.today()
+    tomorrow = today + timedelta(days=1)
+    card = CountCard(TaskStore(tmp_path / "tasks.json"))
+    card.sync_terms(today)
+    assert card.scope.currentData() == "year"
+    schedule = ScheduleStore(tmp_path / "schedule.json")
+    current = Term.create("First", today, today)
+    following = Term.create("Next", tomorrow, tomorrow)
+    schedule.add_term(current)
+    schedule.add_term(following)
+    schedule.save()
+    card.sync_terms(today)
+    assert card.scope.currentData() == current.id
+    card.sync_terms(tomorrow)
+    assert card.scope.currentData() == following.id
+    card.scope.setCurrentIndex(card.scope.findData(current.id))
+    card.sync_terms(tomorrow + timedelta(days=1))
+    assert card.scope.currentData() == current.id
+    card.close()

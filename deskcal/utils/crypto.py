@@ -95,7 +95,12 @@ def load_gist_token() -> Optional[str]:
     encoded = _load_payload().get("github_gist_token")
     if not encoded:
         return None
-    return decrypt(base64.b64decode(encoded))
+    try:
+        return decrypt(base64.b64decode(encoded, validate=True))
+    except (OSError, TypeError, ValueError):
+        # DPAPI ciphertext copied from another account cannot be used here.
+        # Leave the file intact and allow the user to reconfigure sync.
+        return None
 
 
 def save_gist_id(gist_id: str) -> None:

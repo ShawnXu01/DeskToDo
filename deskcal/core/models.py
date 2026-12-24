@@ -2,14 +2,22 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, fields
+from datetime import date, datetime, time
 from enum import Enum
 from typing import Optional
 
 
+def _extra_fields(model, data: dict) -> dict:
+    """保留其他版本写入的扩展字段，避免编辑后丢失。"""
+    known = {f.name for f in fields(model) if not f.name.startswith("_") and f.name != "extra_fields"}
+    if model is DatedTask:
+        known.add("completed_dates")
+    return {key: value for key, value in data.items() if key not in known}
+
+
 class Priority(Enum):
-    """优先级，数值越小越重要，用于排序。"""
+    """持久化的优先级颜色编号。"""
 
     RED = 1
     GREEN = 2
@@ -43,6 +51,12 @@ class RecurrenceRule:
     weekdays: Optional[list[int]] = None
     dates: Optional[list[date]] = None
 
+    excluded: list[date] = field(default_factory=list)
+    added: list[date] = field(default_factory=list)
+    extra_fields: dict = field(default_factory=dict, repr=False)
+
+    _explicit_exceptions: bool = field(default=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         if self.type is RecurrenceType.ONCE and self.date is None:
             raise ValueError("ONCE 类型必须提供 date")
@@ -63,6 +77,29 @@ class RecurrenceRule:
             raise ValueError("SPECIFIC_DATES 类型必须提供 dates")
 
     def occurs_on(self, day: date) -> bool:
+        return day in self.added or (day not in self.excluded and self._scheduled(day))
+
+    def move_occurrence(self, source: date, target: date) -> bool:
+        if not self.occurs_on(source) or self.occurs_on(target):
+            return False
+        if self.type is RecurrenceType.ONCE:
+            self.date = target
+        elif self.type is RecurrenceType.SPECIFIC_DATES:
+            self.dates = sorted({target if d == source else d for d in self.dates})
+        else:
+            self._explicit_exceptions = True
+            # Infinite weekly rules cannot be expanded to a finite date list.
+            if source in self.added:
+                self.added.remove(source)
+            else:
+                self.excluded.append(source)
+            if target in self.excluded:
+                self.excluded.remove(target)
+            else:
+                self.added.append(target)
+        return True
+
+    def _scheduled(self, day: date) -> bool:
         if self.type is RecurrenceType.ONCE:
             return day == self.date
         if self.type is RecurrenceType.DAILY_RANGE:
@@ -79,29 +116,41 @@ class RecurrenceRule:
 
     def to_dict(self) -> dict:
         return {
+            **self.extra_fields,
             "type": self.type.value,
             "date": _date_to_str(self.date) if self.date else None,
             "start": _date_to_str(self.start) if self.start else None,
             "end": _date_to_str(self.end) if self.end else None,
             "weekdays": self.weekdays,
+            **({"excluded": [d.isoformat() for d in self.excluded]} if self.excluded or self._explicit_exceptions else {}),
+            **({"added": [d.isoformat() for d in self.added]} if self.added or self._explicit_exceptions else {}),
             "dates": [_date_to_str(d) for d in self.dates] if self.dates else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "RecurrenceRule":
         return cls(
+            extra_fields=_extra_fields(cls, data),
+            _explicit_exceptions="added" in data or "excluded" in data,
             type=RecurrenceType(data["type"]),
             date=_str_to_date(data["date"]) if data.get("date") else None,
             start=_str_to_date(data["start"]) if data.get("start") else None,
             end=_str_to_date(data["end"]) if data.get("end") else None,
             weekdays=data.get("weekdays"),
+            excluded=[_str_to_date(d) for d in data.get("excluded", [])],
+            added=[_str_to_date(d) for d in data.get("added", [])],
             dates=[_str_to_date(d) for d in data["dates"]] if data.get("dates") else None,
         )
 
 
+def _load_workload(data: dict) -> int | None:
+    level = data.get("workload_level")
+    return level if type(level) is int and 1 <= level <= 5 else None
+
+
 @dataclass
 class DatedTask:
-    """挂在日历某天/某些天上的任务，支持周期规则与按次完成。"""
+    """挂在日历某天/某些天上的任务。"""
 
     id: str
     name: str
@@ -109,12 +158,29 @@ class DatedTask:
     recurrence: RecurrenceRule
     created_at: datetime
     updated_at: datetime
-    completed_dates: set[date] = field(default_factory=set)
+    _legacy_completed_dates: list[str] | None = field(default=None, repr=False)
     deleted_at: Optional[datetime] = None
     source: str = "local"
+    start_time: time | None = None
+    end_time: time | None = None
+    location: str = ""
+    notes: str = ""
+    workload_level: int | None = None
+    extra_fields: dict = field(default_factory=dict, repr=False)
 
     @classmethod
-    def create(cls, name: str, priority: Priority, recurrence: RecurrenceRule) -> "DatedTask":
+    def create(
+        cls,
+        name: str,
+        priority: Priority,
+        recurrence: RecurrenceRule,
+        *,
+        start_time: time | None = None,
+        end_time: time | None = None,
+        location: str = "",
+        notes: str = "",
+        workload_level: int | None = None,
+    ) -> "DatedTask":
         now = datetime.now()
         return cls(
             id=str(uuid.uuid4()),
@@ -123,55 +189,61 @@ class DatedTask:
             recurrence=recurrence,
             created_at=now,
             updated_at=now,
+            workload_level=workload_level,
+            start_time=start_time,
+            end_time=end_time,
+            location=location,
+            notes=notes,
         )
 
     @property
     def is_deleted(self) -> bool:
         return self.deleted_at is not None
 
-    def is_completed_on(self, day: date) -> bool:
-        return day in self.completed_dates
-
-    def set_completed(self, day: date, completed: bool) -> None:
-        if completed:
-            self.completed_dates.add(day)
-        else:
-            self.completed_dates.discard(day)
-        self.updated_at = datetime.now()
-
     def soft_delete(self) -> None:
         self.deleted_at = datetime.now()
         self.updated_at = self.deleted_at
 
-    def sort_key(self, day: date) -> tuple[bool, int]:
-        """未完成靠前、按优先级升序；已完成沉底（组内仍按优先级排）。"""
-        return (self.is_completed_on(day), self.priority.value)
-
     def to_dict(self) -> dict:
-        return {
+        payload = {
+            **self.extra_fields,
             "id": self.id,
             "name": self.name,
             "priority": self.priority.value,
             "recurrence": self.recurrence.to_dict(),
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
-            "completed_dates": [_date_to_str(d) for d in sorted(self.completed_dates)],
             "deleted_at": self.deleted_at.isoformat() if self.deleted_at else None,
             "source": self.source,
+            "workload_level": self.workload_level,
+            "start_time": self.start_time.isoformat(timespec="minutes") if self.start_time is not None else None,
+            "end_time": self.end_time.isoformat(timespec="minutes") if self.end_time is not None else None,
+            "location": self.location,
+            "notes": self.notes,
         }
+        # Preserve older clients’ data when editing a pre-existing task.
+        if self._legacy_completed_dates is not None:
+            payload["completed_dates"] = self._legacy_completed_dates
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict) -> "DatedTask":
         return cls(
+            extra_fields=_extra_fields(cls, data),
             id=data["id"],
             name=data["name"],
             priority=Priority(data["priority"]),
             recurrence=RecurrenceRule.from_dict(data["recurrence"]),
             created_at=datetime.fromisoformat(data["created_at"]),
             updated_at=datetime.fromisoformat(data["updated_at"]),
-            completed_dates={_str_to_date(d) for d in data.get("completed_dates", [])},
+            _legacy_completed_dates=data.get("completed_dates"),
             deleted_at=datetime.fromisoformat(data["deleted_at"]) if data.get("deleted_at") else None,
             source=data.get("source", "local"),
+            workload_level=_load_workload(data),
+            start_time=time.fromisoformat(data["start_time"]) if data.get("start_time") else None,
+            end_time=time.fromisoformat(data["end_time"]) if data.get("end_time") else None,
+            location=data.get("location") or "",
+            notes=data.get("notes") or "",
         )
 
 
@@ -188,9 +260,11 @@ class FloatingTask:
     completed_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
     source: str = "local"
+    workload_level: int | None = None
+    extra_fields: dict = field(default_factory=dict, repr=False)
 
     @classmethod
-    def create(cls, name: str, priority: Priority) -> "FloatingTask":
+    def create(cls, name: str, priority: Priority, *, workload_level: int | None = None) -> "FloatingTask":
         now = datetime.now()
         return cls(
             id=str(uuid.uuid4()),
@@ -198,6 +272,7 @@ class FloatingTask:
             priority=priority,
             created_at=now,
             updated_at=now,
+            workload_level=workload_level,
         )
 
     @property
@@ -218,6 +293,7 @@ class FloatingTask:
 
     def to_dict(self) -> dict:
         return {
+            **self.extra_fields,
             "id": self.id,
             "name": self.name,
             "priority": self.priority.value,
@@ -227,11 +303,13 @@ class FloatingTask:
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "deleted_at": self.deleted_at.isoformat() if self.deleted_at else None,
             "source": self.source,
+            "workload_level": self.workload_level,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "FloatingTask":
         return cls(
+            extra_fields=_extra_fields(cls, data),
             id=data["id"],
             name=data["name"],
             priority=Priority(data["priority"]),
@@ -241,4 +319,5 @@ class FloatingTask:
             completed_at=datetime.fromisoformat(data["completed_at"]) if data.get("completed_at") else None,
             deleted_at=datetime.fromisoformat(data["deleted_at"]) if data.get("deleted_at") else None,
             source=data.get("source", "local"),
+            workload_level=_load_workload(data),
         )

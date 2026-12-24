@@ -7,7 +7,7 @@
 ### 环境要求
 
 - Windows；
-- 64 位 Python 3；
+- 64 位 Python 3.12（建议）；
 - 项目依赖见 [`requirements.txt`](../requirements.txt)。
 
 PyQt6 固定为 `6.6.1`。项目曾在部分 Windows 环境中遇到新版 Qt 的 `Qt6Core.dll` 加载失败（`WinError 127`），原因与处理记录见 [Windows 已知问题](known-issues.md)。
@@ -25,7 +25,7 @@ python -m deskcal.main
 
 1. 运行 `python scripts/gen_qweather_keypair.py` 生成 Ed25519 密钥对；
 2. 将公钥上传到和风天气控制台；
-3. 在 `deskcal/services/weather_service.py` 中填写自己的 `PROJECT_ID` 和 `KID`；
+3. 将项目 ID 和凭据 ID 分别写入用户环境变量 `DESKTODO_QWEATHER_PROJECT_ID`、`DESKTODO_QWEATHER_KID`，重新打开终端；
 4. 将私钥保留在 `secrets/qweather/ed25519-private.pem`，不要提交到 Git。
 
 ## 测试
@@ -49,6 +49,6 @@ python -m PyInstaller desktodo.spec --noconfirm
 构建产物：
 
 - `dist/DeskToDo/`：PyInstaller 单目录应用；
-- `installer_output/DeskToDo-Setup-1.8.exe`：Inno Setup 安装包。
+- `installer_output/DeskToDo-Setup-2.2.1.exe`：Inno Setup 安装包。
 
-> 当前 Windows 打包配置会包含本地的 `secrets/qweather/`。安装包中的私钥可以被提取。公开分发时应先将天气凭证移到服务端或调整打包配置。
+> 2.2.1 默认不打包天气私钥。安装后如需天气，请配置上述环境变量并将匹配的私钥放在 `%APPDATA%\DeskCal\secrets\qweather\ed25519-private.pem`。升级时请检查旧安装目录是否残留此前打包的凭证。

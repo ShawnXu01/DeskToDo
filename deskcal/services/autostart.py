@@ -1,4 +1,4 @@
-"""开机自启：静默读写 Windows 注册表 Run 键，失败时不弹错误（静默容错）。"""
+"""开机自启：与安装器共用当前用户的 Run 键。"""
 from __future__ import annotations
 
 import sys
@@ -20,18 +20,31 @@ def _default_command() -> str:
     return f'"{interpreter}" -m deskcal.main --background'
 
 
-def enable_autostart(target_path: Optional[str] = None) -> None:
+def is_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH) as key:
+            command, _ = winreg.QueryValueEx(key, APP_NAME)
+            return bool(command)
+    except OSError:
+        return False
+
+
+def enable_autostart(target_path: Optional[str] = None) -> Optional[str]:
     command = target_path or _default_command()
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, command)
-    except OSError:
-        pass
+    except OSError as exc:
+        return f"无法添加开机启动项：{exc}"
+    return None
 
 
-def disable_autostart() -> None:
+def disable_autostart() -> Optional[str]:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, APP_NAME)
-    except OSError:
-        pass
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"无法移除开机启动项：{exc}"
+    return None

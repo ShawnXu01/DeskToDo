@@ -2,6 +2,14 @@
 
 DeskToDo 把月历、待办和课表放在桌面上。面板位于壁纸上方、普通应用窗口下方，露出桌面时即可查看和操作。
 
+## Windows 2.2.1 开发分支
+
+当前源码已移植下列功能，尚未在 Windows 上运行、测试或打包。下方下载表仍指向已发布版本。升级前请退出应用并备份 `%APPDATA%\DeskCal\`。验证同步时请使用独立的测试 Gist。
+
+- [Windows 用户指南](USER_GUIDE.md)介绍新版日程编辑、独立面板、课表资源和统计入口。
+- [统计模型](docs/statistics.md)说明五档工作量、准备时间、复习抵扣和学期统计。
+- [开发与打包指南](docs/windows.md)说明依赖与天气凭证配置。新版安装包默认不包含天气私钥。
+
 ## 下载安装
 
 | 平台 | 已公开版本 | 下载安装包 | 使用指南 |
@@ -25,7 +33,7 @@ DeskToDo 把月历、待办和课表放在桌面上。面板位于壁纸上方�
 
 [查看统计模型、标题识别规则与计算示例](https://github.com/ShawnXu01/DeskToDo/blob/codex/macos-port/docs/statistics.md) · [下载 macOS SHA-256 校验文件](https://github.com/ShawnXu01/DeskToDo/releases/download/v2.2.1-macos/DeskToDo-2.2.1-macOS-arm64.dmg.sha256)
 
-## 功能
+## 已公开版本的功能
 
 - **月历日程（macOS）**：点击日期旁的「＋」新建日程，支持全天或指定时段、地点、多行备注，以及单次或指定多日。单击日程查看详情，双击编辑，拖动六点手柄调整顺序或跨日移动。
 - **日程类别（macOS）**：设置里提供九个可命名、启用或停用的固定色位。旧日程沿用原色，对应 Exams、School、Trip 和 General。
@@ -49,9 +57,9 @@ DeskToDo 把月历、待办和课表放在桌面上。面板位于壁纸上方�
 
 备份前先退出应用，再复制数据目录。换设备时可重新配置 Gist Token。
 
-## Windows 移植待办
+## Windows 移植待办与实机验收
 
-Windows 当前公开版本为 **1.8**。下列项目按移植顺序列出，以 macOS **2.2.1** 为参照。
+Windows 当前公开版本为 **1.8**。以 macOS **2.2.1** 为参照。以下复选框记录实机验收进度，代码移植后仍留空。
 
 ### 先保证两端数据往返一致
 

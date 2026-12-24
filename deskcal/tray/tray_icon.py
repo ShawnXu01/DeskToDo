@@ -1,4 +1,4 @@
-"""系统托盘图标：打开设置面板（Phase 4 占位）/ 锁定桌面位置 / 临时隐藏15秒 / 退出。"""
+"""DeskToDo 的系统托盘操作。"""
 from __future__ import annotations
 
 from PyQt6.QtCore import QTimer
@@ -8,6 +8,7 @@ from deskcal.ui.desktop_overlay.overlay_window import OverlayWindow
 from deskcal.utils.icons import app_icon
 
 HIDE_DURATION_MS = 15_000
+HIDE_LABEL = "临时隐藏 15 秒"
 
 
 class TrayIcon(QSystemTrayIcon):
@@ -17,7 +18,7 @@ class TrayIcon(QSystemTrayIcon):
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self._window.show)
+        self._hide_timer.timeout.connect(self._restore_panels)
 
         menu = QMenu()
 
@@ -25,7 +26,7 @@ class TrayIcon(QSystemTrayIcon):
         self._config_action.triggered.connect(self._window.open_config_panel)
 
         self._tour_action = menu.addAction("重新查看使用引导")
-        self._tour_action.triggered.connect(self._window.start_guided_tour)
+        self._tour_action.triggered.connect(self._restart_tour)
         self._window.set_tour_tray_hint_callback(self._show_tour_tray_hint)
 
         self._lock_action = menu.addAction("锁定桌面位置")
@@ -33,8 +34,8 @@ class TrayIcon(QSystemTrayIcon):
         self._lock_action.setChecked(True)
         self._lock_action.toggled.connect(self._window.set_locked)
 
-        self._hide_action = menu.addAction("临时隐藏15秒")
-        self._hide_action.triggered.connect(self._hide_temporarily)
+        self._hide_action = menu.addAction(HIDE_LABEL)
+        self._hide_action.triggered.connect(self._toggle_temporary_hide)
 
         menu.addSeparator()
         quit_action = menu.addAction("退出")
@@ -48,14 +49,29 @@ class TrayIcon(QSystemTrayIcon):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self._window.open_config_panel()
 
-    def _hide_temporarily(self) -> None:
-        self._window.hide()
+    def _toggle_temporary_hide(self) -> None:
+        if self._hide_timer.isActive():
+            self._restore_panels()
+            return
+        self._window.set_desktop_visible(False)
         self._hide_timer.start(HIDE_DURATION_MS)
+        self._hide_action.setText("提前结束隐藏")
+
+    def _restore_panels(self) -> None:
+        self._hide_timer.stop()
+        self._window.set_desktop_visible(True)
+        self._hide_action.setText(HIDE_LABEL)
+
+    def _restart_tour(self) -> None:
+        if self._hide_timer.isActive():
+            self._restore_panels()
+        self._window.start_guided_tour()
 
     def _show_tour_tray_hint(self) -> None:
+        message = "左键托盘图标可以打开设置；右键可以解锁布局、临时隐藏或退出。"
         self.showMessage(
             "DeskToDo 在这里",
-            "左键托盘图标可以打开设置；右键可以解锁布局、临时隐藏或退出。",
+            message,
             QSystemTrayIcon.MessageIcon.Information,
             5000,
         )
